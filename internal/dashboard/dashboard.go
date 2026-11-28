@@ -30,9 +30,9 @@ import (
 
 	"golang.org/x/image/draw"
 
-	"github.com/local/photovault/internal/config"
-	"github.com/local/photovault/internal/storage"
-	"github.com/local/photovault/internal/store"
+	"github.com/hotroso/photovault/internal/config"
+	"github.com/hotroso/photovault/internal/storage"
+	"github.com/hotroso/photovault/internal/store"
 )
 
 // Dashboard gom phụ thuộc cho các trang xem ảnh.

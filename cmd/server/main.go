@@ -17,10 +17,10 @@ import (
 	"os"
 	"time"
 
-	"github.com/local/photovault/internal/config"
-	"github.com/local/photovault/internal/server"
-	"github.com/local/photovault/internal/storage"
-	"github.com/local/photovault/internal/store"
+	"github.com/hotroso/photovault/internal/config"
+	"github.com/hotroso/photovault/internal/server"
+	"github.com/hotroso/photovault/internal/storage"
+	"github.com/hotroso/photovault/internal/store"
 )
 
 func main() {

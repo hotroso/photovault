@@ -5,10 +5,10 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/local/photovault/internal/auth"
-	"github.com/local/photovault/internal/config"
-	"github.com/local/photovault/internal/httpx"
-	"github.com/local/photovault/internal/store"
+	"github.com/hotroso/photovault/internal/auth"
+	"github.com/hotroso/photovault/internal/config"
+	"github.com/hotroso/photovault/internal/httpx"
+	"github.com/hotroso/photovault/internal/store"
 )
 
 // pollTTL: spec Nextcloud cho token sống 20 phút.

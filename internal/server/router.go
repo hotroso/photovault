@@ -7,14 +7,14 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/local/photovault/internal/auth"
-	"github.com/local/photovault/internal/compat"
-	"github.com/local/photovault/internal/config"
-	"github.com/local/photovault/internal/dashboard"
-	"github.com/local/photovault/internal/httpx"
-	"github.com/local/photovault/internal/storage"
-	"github.com/local/photovault/internal/store"
-	"github.com/local/photovault/internal/webdav"
+	"github.com/hotroso/photovault/internal/auth"
+	"github.com/hotroso/photovault/internal/compat"
+	"github.com/hotroso/photovault/internal/config"
+	"github.com/hotroso/photovault/internal/dashboard"
+	"github.com/hotroso/photovault/internal/httpx"
+	"github.com/hotroso/photovault/internal/storage"
+	"github.com/hotroso/photovault/internal/store"
+	"github.com/hotroso/photovault/internal/webdav"
 )
 
 // Deps gom các phụ thuộc runtime cho router.

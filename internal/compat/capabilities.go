@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"syscall"
 
-	"github.com/local/photovault/internal/config"
-	"github.com/local/photovault/internal/httpx"
+	"github.com/hotroso/photovault/internal/config"
+	"github.com/hotroso/photovault/internal/httpx"
 )
 
 // Capabilities xử lý GET /ocs/v1.php|v2.php/cloud/capabilities.

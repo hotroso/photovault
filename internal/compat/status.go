@@ -7,8 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/local/photovault/internal/config"
-	"github.com/local/photovault/internal/httpx"
+	"github.com/hotroso/photovault/internal/config"
+	"github.com/hotroso/photovault/internal/httpx"
 )
 
 // statusPayload khớp đúng 8 field mà status.php thật trả về

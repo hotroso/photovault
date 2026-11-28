@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/local/photovault/internal/store"
+	"github.com/hotroso/photovault/internal/store"
 )
 
 // Sinh thumbnail:

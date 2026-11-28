@@ -19,9 +19,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/local/photovault/internal/config"
-	"github.com/local/photovault/internal/storage"
-	"github.com/local/photovault/internal/store"
+	"github.com/hotroso/photovault/internal/config"
+	"github.com/hotroso/photovault/internal/storage"
+	"github.com/hotroso/photovault/internal/store"
 )
 
 // Handler phục vụ các method WebDAV.

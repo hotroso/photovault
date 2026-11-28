@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/local/photovault/internal/store"
+	"github.com/hotroso/photovault/internal/store"
 )
 
 // walk liệt kê mọi file thường trong root (bỏ .uploads/, .part, file ẩn .thumbs).

@@ -1,4 +1,4 @@
-module github.com/local/photovault
+module github.com/hotroso/photovault
 
 go 1.22
 

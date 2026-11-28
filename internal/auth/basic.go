@@ -5,7 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 
-	"github.com/local/photovault/internal/store"
+	"github.com/hotroso/photovault/internal/store"
 )
 
 // Verifier kiểm tra app password. Tách interface để dễ test và để phần WebDAV

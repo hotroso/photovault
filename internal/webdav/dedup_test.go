@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/local/photovault/internal/storage"
-	"github.com/local/photovault/internal/store"
+	"github.com/hotroso/photovault/internal/storage"
+	"github.com/hotroso/photovault/internal/store"
 )
 
 // TestStoreWithDedup kiểm tra luồng stage → tra hash toàn cục → finalize:

@@ -2,7 +2,10 @@
 
 **Lightweight, Nextcloud-compatible self-hosted photo & video backup server written in Go — bit-exact raw originals, streaming SHA-256 verification, native Nextcloud iOS/Android auto-upload, and a fast web gallery.**
 
+[![CI](https://github.com/hotroso/photovault/actions/workflows/ci.yml/badge.svg)](https://github.com/hotroso/photovault/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/hotroso/photovault.svg)](https://pkg.go.dev/github.com/hotroso/photovault)
 [![Go 1.22+](https://img.shields.io/badge/Go-1.22%2B-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2EA44F?style=flat-square)](LICENSE)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Index-336791?style=flat-square&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
 [![Redis](https://img.shields.io/badge/Redis-Auth%20%26%20Cache-DC382D?style=flat-square&logo=redis&logoColor=white)](https://redis.io/)
 [![Nextcloud Compatible](https://img.shields.io/badge/Client-Nextcloud%20iOS%20%2F%20Android-0082C9?style=flat-square&logo=nextcloud&logoColor=white)](https://nextcloud.com/clients/)
@@ -200,12 +203,23 @@ To stay small, fast, and reliable as a raw backup vault, PhotoVault intentionall
 ## Development
 
 ```bash
+# Install binaries directly via Go
+go install github.com/hotroso/photovault/cmd/server@latest
+go install github.com/hotroso/photovault/cmd/verify@latest
+go install github.com/hotroso/photovault/cmd/reindex@latest
+
 # Run unit tests
 go test ./...
 
 # Run server locally
 go run ./cmd/server -env .env
 ```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
 
 ---
 

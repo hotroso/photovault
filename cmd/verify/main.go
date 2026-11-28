@@ -9,9 +9,9 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/local/photovault/internal/config"
-	"github.com/local/photovault/internal/integrity"
-	"github.com/local/photovault/internal/store"
+	"github.com/hotroso/photovault/internal/config"
+	"github.com/hotroso/photovault/internal/integrity"
+	"github.com/hotroso/photovault/internal/store"
 )
 
 func main() {
