@@ -11,21 +11,21 @@ import (
 	"time"
 )
 
-// WebDAV SEARCH (RFC 5323 basicsearch) — tab Media của app Nextcloud iOS gửi:
+// WebDAV SEARCH (RFC 5323 basicsearch) — sent by the Nextcloud iOS app's Media tab:
 //
 //	SEARCH /remote.php/dav
-//	  scope:  /files/<user>/<thư mục media>, depth infinity
+//	  scope:  /files/<user>/<media folder>, depth infinity
 //	  where:  getcontenttype LIKE image/% OR video/%
 //	          AND getlastmodified <= <lessDate> AND >= <greaterDate>  (RFC 3339)
 //	  limit:  nresults
-//	  header: X-NC-Paginate / -Offset / -Count khi app phân trang
+//	  header: X-NC-Paginate / -Offset / -Count when paginating
 //
-// Server chỉ hỗ trợ đúng dạng truy vấn media này. Truy vấn khác (vd tìm theo
-// tên) trả danh sách rỗng thay vì lỗi.
+// Only this media query pattern is supported; other queries (e.g., search by name)
+// return an empty multistatus instead of an error.
 
 const (
-	searchMaxResults   = 50000 // trần số kết quả một truy vấn
-	searchDefaultCount = 200   // cỡ trang khi app phân trang mà không gửi Count
+	searchMaxResults   = 50000 // maximum results per query
+	searchDefaultCount = 200   // default page size when paginating without Count
 )
 
 type searchQuery struct {
@@ -33,10 +33,10 @@ type searchQuery struct {
 	from  *time.Time // gte/gt
 	to    *time.Time // lte/lt
 	limit int
-	media bool // có điều kiện getcontenttype image/% hoặc video/%
+	media bool // whether query filters getcontenttype image/% or video/%
 }
 
-// ServeSearch xử lý SEARCH /remote.php/dav.
+// ServeSearch handles SEARCH /remote.php/dav.
 func (h *Handler) ServeSearch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "SEARCH" {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -44,12 +44,12 @@ func (h *Handler) ServeSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
-		http.Error(w, "đọc body lỗi", http.StatusBadRequest)
+		http.Error(w, "failed to read request body", http.StatusBadRequest)
 		return
 	}
 	q, err := parseSearch(body)
 	if err != nil {
-		http.Error(w, "truy vấn SEARCH không hợp lệ", http.StatusBadRequest)
+		http.Error(w, "invalid SEARCH query", http.StatusBadRequest)
 		return
 	}
 
@@ -70,13 +70,13 @@ func (h *Handler) ServeSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	photos, err := h.pg.SearchMedia(r.Context(), scope+"/", q.from, q.to, limit)
 	if err != nil {
-		h.logger.Error("SEARCH truy vấn lỗi", "err", err)
+		h.logger.Error("SEARCH query failed", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	// Phân trang kiểu Nextcloud: app gửi offset/count, server báo còn trang sau
-	// bằng X-NC-Paginate: true.
+	// Nextcloud-style pagination: client sends offset/count, server signals more pages
+	// by responding with X-NC-Paginate: true.
 	page := photos
 	if strings.EqualFold(r.Header.Get("X-NC-Paginate"), "true") {
 		offset, _ := strconv.Atoi(r.Header.Get("X-NC-Paginate-Offset"))
@@ -104,9 +104,9 @@ func (h *Handler) ServeSearch(w http.ResponseWriter, r *http.Request) {
 	writeMultistatus(w, h.logger, ms)
 }
 
-// parseSearch rút phạm vi, khoảng ngày, giới hạn và điều kiện media từ body
-// basicsearch. Chỉ dựa vào tên phần tử (bỏ namespace) nên chịu được các biến
-// thể nhỏ giữa các phiên bản app (lt/lte, gt/gte).
+// parseSearch extracts scope, date range, limit, and media filter from a basicsearch XML body.
+// Matching on local element names (ignoring namespaces) tolerates minor variations across app
+// versions (e.g. lt/lte, gt/gte).
 func parseSearch(body []byte) (searchQuery, error) {
 	var q searchQuery
 	dec := xml.NewDecoder(bytes.NewReader(body))
@@ -172,7 +172,7 @@ func contains(stack []string, name string) bool {
 	return false
 }
 
-// parseSearchTime nhận RFC 3339 (app hiện tại), định dạng HTTP, hoặc unix giây.
+// parseSearchTime accepts RFC 3339 (current app), HTTP date formats, or Unix seconds.
 func parseSearchTime(s string) (time.Time, bool) {
 	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05Z0700", http.TimeFormat, time.RFC1123Z} {
 		if t, err := time.Parse(layout, s); err == nil {

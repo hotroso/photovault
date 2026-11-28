@@ -1,7 +1,8 @@
-// Package dashboard phục vụ giao diện web xem ảnh đã backup: thumbnail + lọc ngày.
+// Package dashboard serves the web UI for browsing backed-up photos: thumbnails + date filtering.
 //
-// Thumbnail chỉ sinh cho ảnh JPEG/PNG (thư viện chuẩn). HEIC/video hiển thị thẻ
-// có icon + metadata, bấm vào mở file gốc. Thumbnail KHÔNG đụng file gốc.
+// Built-in thumbnails are generated only for JPEG/PNG images (standard library). HEIC/video
+// files display a card with an icon + metadata and open the original file on click.
+// Thumbnails NEVER touch original files.
 package dashboard
 
 import (
@@ -35,58 +36,58 @@ import (
 	"github.com/hotroso/photovault/internal/store"
 )
 
-// Dashboard gom phụ thuộc cho các trang xem ảnh.
+// Dashboard bundles dependencies for the photo viewing pages.
 type Dashboard struct {
 	cfg    *config.Config
 	store  *storage.Storage
 	pg     *store.Postgres
 	logger *slog.Logger
 
-	// thumbSem giới hạn số thumbnail được decode đồng thời. Decode một ảnh
-	// 48MP tốn ~75–200MB RAM; trình duyệt (HTTP/2 qua Caddy) có thể bắn hàng
-	// chục request /thumb cùng lúc → không giới hạn sẽ OOM.
+	// thumbSem limits how many thumbnails are decoded concurrently. Decoding a
+	// 48MP image takes ~75–200MB of RAM; browsers (HTTP/2 via Caddy) can fire
+	// dozens of /thumb requests at once → without a limit this will OOM.
 	thumbSem chan struct{}
 
-	tools thumbTools // vipsthumbnail/ffmpeg tìm thấy lúc khởi động
+	tools thumbTools // vipsthumbnail/ffmpeg discovered at startup
 }
 
 const (
-	// Thumbnail theo CHIỀU CAO vì gallery xếp theo hàng: 360px đủ nét cho hàng
-	// ~180–230px trên màn hình HiDPI. Ảnh panorama giới hạn chiều rộng.
+	// Thumbnails are sized by HEIGHT because the gallery uses a row layout: 360px
+	// is sharp enough for ~180–230px rows on HiDPI displays. Panoramas cap width.
 	thumbHeight      = 360
 	thumbMaxWidth    = 1080
-	thumbMaxPixels   = 64_000_000 // từ chối ảnh > 64MP (chống decompression bomb; iPhone 48MP vẫn qua)
-	thumbConcurrency = 2          // số decode chạy song song tối đa
-	thumbCacheDir    = ".thumbs"  // cache trong DataDir; reindex/verify đã bỏ qua thư mục này
-	thumbCacheVer    = "v2"       // đổi khi thay cách sinh thumbnail để bỏ cache cũ
+	thumbMaxPixels   = 64_000_000 // reject images > 64MP (decompression bomb protection; iPhone 48MP still passes)
+	thumbConcurrency = 2          // maximum concurrent decodes
+	thumbCacheDir    = ".thumbs"  // cache inside DataDir; reindex/verify already skips this directory
+	thumbCacheVer    = "v2"       // bump when changing thumbnail generation to invalidate old cache
 
-	pageDefault = 150 // số ảnh mỗi trang của /api/photos
+	pageDefault = 150 // number of photos per page for /api/photos
 	pageMax     = 500
 )
 
 //go:embed static
 var staticFiles embed.FS
 
-// StaticHandler phục vụ /static/ (JS/CSS gallery nhúng trong binary).
+// StaticHandler serves /static/ (gallery JS/CSS embedded in the binary).
 func StaticHandler() http.Handler {
 	sub, err := fs.Sub(staticFiles, "static")
 	if err != nil {
-		panic(err) // chỉ xảy ra nếu go:embed sai đường dẫn — lỗi lúc build
+		panic(err) // only happens if go:embed path is wrong — build-time bug
 	}
 	files := http.StripPrefix("/static/", http.FileServerFS(sub))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// File nhỏ; no-cache để deploy bản mới là trình duyệt nhận ngay.
+		// Small files; no-cache so browsers pick up new deployments immediately.
 		w.Header().Set("Cache-Control", "no-cache")
 		files.ServeHTTP(w, r)
 	})
 }
 
-var errThumbTooLarge = errors.New("ảnh quá lớn để tạo thumbnail")
+var errThumbTooLarge = errors.New("image too large to generate thumbnail")
 
-// New tạo dashboard.
+// New creates a new Dashboard.
 func New(cfg *config.Config, st *storage.Storage, pg *store.Postgres, logger *slog.Logger) *Dashboard {
 	tools := detectThumbTools()
-	logger.Info("công cụ thumbnail", "vipsthumbnail", tools.vips != "", "ffmpeg", tools.ffmpeg != "")
+	logger.Info("thumbnail tools", "vipsthumbnail", tools.vips != "", "ffmpeg", tools.ffmpeg != "")
 	return &Dashboard{
 		cfg:      cfg,
 		store:    st,
@@ -102,16 +103,16 @@ type viewItem struct {
 	Name    string
 	SizeKB  int64
 	TakenAt string
-	IsImage bool // JPEG/PNG → có thumbnail; còn lại hiển thị icon
+	IsImage bool // JPEG/PNG → has thumbnail; others display an icon
 	MIME    string
-	IsTrash bool   // true khi hiển thị trong trang thùng rác
-	DupInfo string // tên bản gốc mà file này trùng (chỉ dùng ở trang rác)
+	IsTrash bool   // true when displayed on the recycle bin page
+	DupInfo string // original filename that this file duplicates (used on the recycle bin page only)
 }
 
 var page = template.Must(template.New("dash").Parse(`<!doctype html>
-<html lang="vi"><head><meta charset="utf-8">
+<html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Backup ảnh iPhone</title>
+<title>iPhone Photo Backup</title>
 <style>
  body{font-family:system-ui,sans-serif;margin:0;background:#fafafa;color:#1a1a1a}
  header{position:sticky;top:0;z-index:10;padding:1rem 1.5rem;background:rgba(255,255,255,.95);backdrop-filter:blur(6px);border-bottom:1px solid #eee;display:flex;gap:1rem;align-items:center;flex-wrap:wrap}
@@ -139,17 +140,17 @@ var page = template.Must(template.New("dash").Parse(`<!doctype html>
 <link rel="stylesheet" href="/static/gallery.css">
 </head><body>
 <header>
- <h1>Backup ảnh iPhone</h1>
+ <h1>iPhone Photo Backup</h1>
  <nav>
-   <a href="/dashboard" class="{{if not .Trash}}active{{end}}">Ảnh</a>
-   <a href="/dashboard?view=trash" class="{{if .Trash}}active{{end}}">Thùng rác ({{.TrashCount}})</a>
+   <a href="/dashboard" class="{{if not .Trash}}active{{end}}">Photos</a>
+   <a href="/dashboard?view=trash" class="{{if .Trash}}active{{end}}">Recycle Bin ({{.TrashCount}})</a>
  </nav>
- <span class="stat">{{.Count}} mục · user <code>{{.User}}</code></span>
+ <span class="stat">{{.Count}} items · user <code>{{.User}}</code></span>
  {{if not .Trash}}
  <form method="GET" action="/dashboard">
-   <label>Ngày: <input type="date" name="date" value="{{.Date}}"></label>
-   <button type="submit">Lọc</button>
-   {{if .Date}}<a href="/dashboard">Bỏ lọc</a>{{end}}
+   <label>Date: <input type="date" name="date" value="{{.Date}}"></label>
+   <button type="submit">Filter</button>
+   {{if .Date}}<a href="/dashboard">Clear filter</a>{{end}}
  </form>
  {{end}}
 </header>
@@ -158,12 +159,12 @@ var page = template.Must(template.New("dash").Parse(`<!doctype html>
  <div id="gallery" data-date="{{.Date}}"></div>
  <p id="gallery-status" role="status" aria-live="polite"></p>
 </main>
-<div id="lb" class="lb" role="dialog" aria-modal="true" aria-label="Xem ảnh" hidden>
+<div id="lb" class="lb" role="dialog" aria-modal="true" aria-label="Photo viewer" hidden>
  <div class="lb-stage"></div>
- <button type="button" class="lb-btn lb-close" aria-label="Đóng">✕</button>
- <button type="button" class="lb-btn lb-prev" aria-label="Ảnh trước">‹</button>
- <button type="button" class="lb-btn lb-next" aria-label="Ảnh sau">›</button>
- <div class="lb-bar"><span class="lb-cap"></span><a class="lb-open" target="_blank" rel="noopener">Mở file gốc</a></div>
+ <button type="button" class="lb-btn lb-close" aria-label="Close">✕</button>
+ <button type="button" class="lb-btn lb-prev" aria-label="Previous photo">‹</button>
+ <button type="button" class="lb-btn lb-next" aria-label="Next photo">›</button>
+ <div class="lb-bar"><span class="lb-cap"></span><a class="lb-open" target="_blank" rel="noopener">Open original</a></div>
 </div>
 <script src="/static/gallery.js" defer></script>
 {{else if .Items}}
@@ -175,10 +176,10 @@ var page = template.Must(template.New("dash").Parse(`<!doctype html>
      {{if .IsImage}}<img loading="lazy" src="/thumb?path={{.RelPath}}" alt="{{.Name}}">
      {{else}}<div class="icon">{{if eq .MIME "video/quicktime"}}🎞️{{else if eq .MIME "video/mp4"}}🎞️{{else}}🖼️{{end}}</div>{{end}}
    </a>
-   <div class="meta"><div class="nm">{{.Name}}</div><div class="sub">{{.TakenAt}} · {{.SizeKB}} KB</div><div class="dup">trùng với {{if .DupInfo}}{{.DupInfo}}{{else}}(không rõ bản gốc){{end}}</div></div>
+   <div class="meta"><div class="nm">{{.Name}}</div><div class="sub">{{.TakenAt}} · {{.SizeKB}} KB</div><div class="dup">duplicate of {{if .DupInfo}}{{.DupInfo}}{{else}}(unknown original){{end}}</div></div>
    <div class="actions">
-     <form method="POST" action="/trash/restore"><input type="hidden" name="rel" value="{{.RelPath}}"><button type="submit">Khôi phục</button></form>
-     <form method="POST" action="/trash/delete"><input type="hidden" name="rel" value="{{.RelPath}}"><button type="submit" class="danger">Xoá vĩnh viễn</button></form>
+     <form method="POST" action="/trash/restore"><input type="hidden" name="rel" value="{{.RelPath}}"><button type="submit">Restore</button></form>
+     <form method="POST" action="/trash/delete"><input type="hidden" name="rel" value="{{.RelPath}}"><button type="submit" class="danger">Delete permanently</button></form>
    </div>
  </div>
  {{else}}
@@ -191,44 +192,45 @@ var page = template.Must(template.New("dash").Parse(`<!doctype html>
  {{end}}
 </div>
 {{else}}
-<div class="empty">Thùng rác trống.</div>
+<div class="empty">Recycle bin is empty.</div>
 {{end}}
 </body></html>`))
 
-// Index phục vụ GET /dashboard (?date=YYYY-MM-DD để lọc, ?view=trash xem thùng rác).
+// Index serves GET /dashboard (?date=YYYY-MM-DD to filter, ?view=trash for recycle bin).
 //
-// Trang ảnh chính chỉ trả khung HTML; ảnh được gallery.js tải dần qua /api/photos
-// (cuộn vô hạn). Trang thùng rác vẫn render phía server vì số lượng nhỏ.
+// The main photos page returns only the HTML shell; gallery.js loads photos
+// incrementally via /api/photos (infinite scroll). The recycle bin page is still
+// server-rendered because the item count is small.
 func (d *Dashboard) Index(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	dateStr := r.URL.Query().Get("date")
 	if dateStr != "" {
 		if _, err := time.ParseInLocation("2006-01-02", dateStr, time.Local); err != nil {
-			dateStr = "" // ngày không hợp lệ → bỏ lọc
+			dateStr = "" // invalid date → clear filter
 		}
 	}
 	trashView := r.URL.Query().Get("view") == "trash"
 
 	trashCount, err := d.pg.CountByTrash(ctx, true)
 	if err != nil {
-		d.logger.Error("đếm thùng rác lỗi", "err", err)
+		d.logger.Error("failed to count trash items", "err", err)
 	}
 	count, err := d.pg.CountByTrash(ctx, false)
 	if err != nil {
-		d.logger.Error("đếm ảnh lỗi", "err", err)
+		d.logger.Error("failed to count photos", "err", err)
 	}
 
 	items := make([]viewItem, 0)
 	if trashView {
 		trash, err := d.pg.ListTrash(ctx, 2000)
 		if err != nil {
-			d.logger.Error("truy vấn thùng rác lỗi", "err", err)
+			d.logger.Error("failed to query recycle bin", "err", err)
 		}
 		for _, p := range trash {
 			dupInfo := ""
 			if p.DupOf != nil {
 				if orig, gerr := d.pg.GetByID(ctx, *p.DupOf); gerr != nil {
-					d.logger.Error("tra bản gốc của file trùng lỗi", "err", gerr, "dup_of", *p.DupOf)
+					d.logger.Error("failed to look up duplicate original", "err", gerr, "dup_of", *p.DupOf)
 				} else if orig != nil {
 					dupInfo = orig.OriginalName
 					if dupInfo == "" {
@@ -259,26 +261,26 @@ func (d *Dashboard) Index(w http.ResponseWriter, r *http.Request) {
 		Items      []viewItem
 	}{d.cfg.User, count, dateStr, trashView, trashCount, items}
 	if err := page.Execute(w, data); err != nil {
-		d.logger.Error("render dashboard lỗi", "err", err)
+		d.logger.Error("failed to render dashboard", "err", err)
 	}
 }
 
-// apiPhoto là một mục trả cho gallery.js.
+// apiPhoto is a single item returned to gallery.js.
 type apiPhoto struct {
-	Path   string `json:"path"`   // rel_path vật lý, dùng cho /thumb và /media
-	Name   string `json:"name"`   // tên gốc
-	Taken  string `json:"taken"`  // "2006-01-02T15:04" giờ địa phương (7 ký tự đầu = khoá tháng)
-	Label  string `json:"label"`  // ngày giờ hiển thị
-	SizeKB int64  `json:"sizeKB"` // dung lượng
+	Path   string `json:"path"`   // physical rel_path, used for /thumb and /media
+	Name   string `json:"name"`   // original filename
+	Taken  string `json:"taken"`  // "2006-01-02T15:04" local time (first 7 chars = month key)
+	Label  string `json:"label"`  // formatted display date/time
+	SizeKB int64  `json:"sizeKB"` // file size in KB
 	Kind   string `json:"kind"`   // "image" | "video" | "other"
-	Thumb  bool   `json:"thumb"`  // có /thumb (ảnh, HEIC qua vips, ảnh bìa video qua ffmpeg)
-	W      int    `json:"w"`      // kích thước hiển thị đã xoay EXIF; 0 = không rõ
+	Thumb  bool   `json:"thumb"`  // has /thumb (images, HEIC via vips, video poster via ffmpeg)
+	W      int    `json:"w"`      // EXIF-oriented display dimensions; 0 = unknown
 	H      int    `json:"h"`
 }
 
-// APIPhotos phục vụ GET /api/photos?cursor=&limit=&date= — một trang ảnh cho
-// gallery cuộn vô hạn. Phân trang keyset theo (taken_at, id): trả "next" để lấy
-// trang sau, rỗng khi hết.
+// APIPhotos serves GET /api/photos?cursor=&limit=&date= — a page of photos for
+// the infinite-scroll gallery. Uses keyset pagination on (taken_at, id): returns
+// "next" to fetch the following page, or empty when exhausted.
 func (d *Dashboard) APIPhotos(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := r.URL.Query()
@@ -292,7 +294,7 @@ func (d *Dashboard) APIPhotos(w http.ResponseWriter, r *http.Request) {
 	if c := q.Get("cursor"); c != "" {
 		pc, ok := parseCursor(c)
 		if !ok {
-			http.Error(w, "cursor không hợp lệ", http.StatusBadRequest)
+			http.Error(w, "invalid cursor", http.StatusBadRequest)
 			return
 		}
 		after = &pc
@@ -302,17 +304,17 @@ func (d *Dashboard) APIPhotos(w http.ResponseWriter, r *http.Request) {
 	if ds := q.Get("date"); ds != "" {
 		day, err := time.ParseInLocation("2006-01-02", ds, time.Local)
 		if err != nil {
-			http.Error(w, "date không hợp lệ", http.StatusBadRequest)
+			http.Error(w, "invalid date", http.StatusBadRequest)
 			return
 		}
 		next := day.AddDate(0, 0, 1)
 		from, to = &day, &next
 	}
 
-	// Lấy dư 1 bản ghi để biết còn trang sau hay không.
+	// Fetch 1 extra record to know whether another page exists.
 	photos, err := d.pg.ListPage(ctx, after, from, to, limit+1)
 	if err != nil {
-		d.logger.Error("truy vấn trang ảnh lỗi", "err", err)
+		d.logger.Error("failed to query photo page", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -350,11 +352,11 @@ func (d *Dashboard) APIPhotos(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
-		d.logger.Warn("ghi JSON trang ảnh lỗi", "err", err)
+		d.logger.Warn("failed to encode photo page JSON", "err", err)
 	}
 }
 
-// parseCursor đọc cursor dạng "<taken_at unix nano>_<id>".
+// parseCursor parses a cursor in the format "<taken_at unix nano>_<id>".
 func parseCursor(s string) (store.PageCursor, bool) {
 	ns, id, ok := strings.Cut(s, "_")
 	if !ok {
@@ -368,9 +370,9 @@ func parseCursor(s string) (store.PageCursor, bool) {
 	return store.PageCursor{TakenAt: time.Unix(0, n), ID: i}, true
 }
 
-// fillDimensions đo kích thước cho các ảnh chưa có (lần đầu xem) rồi lưu vào DB,
-// để những lần sau khỏi đọc file. Chỉ đọc header + EXIF, không decode pixel;
-// tối đa 4 file song song.
+// fillDimensions measures dimensions for photos that don't have them yet (first view)
+// and persists them to the DB so subsequent requests avoid reading files. Reads only
+// headers + EXIF without decoding pixels; up to 4 files concurrently.
 func (d *Dashboard) fillDimensions(ctx context.Context, photos []store.Photo) {
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
@@ -386,14 +388,14 @@ func (d *Dashboard) fillDimensions(ctx context.Context, photos []store.Photo) {
 			defer func() { <-sem }()
 			p.Width, p.Height = d.measure(p.RelPath)
 			if err := d.pg.SetDimensions(ctx, p.ID, p.Width, p.Height); err != nil {
-				d.logger.Warn("lưu kích thước ảnh lỗi", "rel", p.RelPath, "err", err)
+				d.logger.Warn("failed to save image dimensions", "rel", p.RelPath, "err", err)
 			}
 		}()
 	}
 	wg.Wait()
 }
 
-// measure trả kích thước hiển thị (đã xoay theo EXIF) của ảnh; -1,-1 nếu không đọc được.
+// measure returns the EXIF-oriented display dimensions of an image, or -1,-1 on error.
 func (d *Dashboard) measure(rel string) (int, int) {
 	f, err := d.store.Open(rel)
 	if err != nil {
@@ -410,7 +412,7 @@ func (d *Dashboard) measure(rel string) (int, int) {
 	return cfg.Width, cfg.Height
 }
 
-// mediaKind phân loại để gallery biết cách hiển thị (ảnh / video có nút play).
+// mediaKind classifies a MIME type so the gallery knows how to render it (image vs video with play button).
 func mediaKind(mime string) string {
 	m := strings.ToLower(mime)
 	switch {
@@ -423,47 +425,47 @@ func mediaKind(mime string) string {
 	}
 }
 
-// TrashDelete phục vụ POST /trash/delete — xoá vĩnh viễn một file trong thùng rác
-// khỏi đĩa VÀ khỏi chỉ mục. Chỉ chấp nhận rel nằm dưới recyclebin/.
+// TrashDelete serves POST /trash/delete — permanently deletes a file in the
+// recycle bin from both disk AND index. Only accepts rel paths under recyclebin/.
 func (d *Dashboard) TrashDelete(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "form không hợp lệ", http.StatusBadRequest)
+		http.Error(w, "invalid form", http.StatusBadRequest)
 		return
 	}
 	rel := r.FormValue("rel")
 	if !isRecyclebinRel(rel) {
-		http.Error(w, "chỉ xoá được file trong thùng rác", http.StatusBadRequest)
+		http.Error(w, "can only delete files in the recycle bin", http.StatusBadRequest)
 		return
 	}
 	ctx := r.Context()
 	if err := d.store.Remove(rel); err != nil {
-		d.logger.Error("xoá file thùng rác khỏi đĩa lỗi", "err", err, "rel", rel)
-		http.Error(w, "xoá file lỗi", http.StatusInternalServerError)
+		d.logger.Error("failed to remove trash file from disk", "err", err, "rel", rel)
+		http.Error(w, "failed to delete file", http.StatusInternalServerError)
 		return
 	}
 	if err := d.pg.DeletePhotoByRelPath(ctx, rel); err != nil {
-		d.logger.Error("xoá bản ghi thùng rác khỏi DB lỗi", "err", err, "rel", rel)
+		d.logger.Error("failed to delete trash record from DB", "err", err, "rel", rel)
 	}
-	d.logger.Info("đã xoá vĩnh viễn file trong thùng rác", "rel", rel)
+	d.logger.Info("permanently deleted trash file", "rel", rel)
 	http.Redirect(w, r, "/dashboard?view=trash", http.StatusSeeOther)
 }
 
-// TrashRestore phục vụ POST /trash/restore — khôi phục một file từ recyclebin/
-// về photos/ (collision-safe), cập nhật is_trash=false, dup_of=NULL. File di
-// chuyển trên đĩa là source of truth; DB chỉ chạy theo. Chỉ nhận rel dưới recyclebin/.
+// TrashRestore serves POST /trash/restore — restores a file from recyclebin/
+// back to photos/ (collision-safe), updating is_trash=false, dup_of=NULL. The file
+// move on disk is the source of truth; the DB follows. Only accepts rel under recyclebin/.
 func (d *Dashboard) TrashRestore(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "form không hợp lệ", http.StatusBadRequest)
+		http.Error(w, "invalid form", http.StatusBadRequest)
 		return
 	}
 	rel := r.FormValue("rel")
 	if !isRecyclebinRel(rel) {
-		http.Error(w, "chỉ khôi phục được file trong thùng rác", http.StatusBadRequest)
+		http.Error(w, "can only restore files in the recycle bin", http.StatusBadRequest)
 		return
 	}
 	ctx := r.Context()
 
-	// Giữ ngày gốc: lấy mtime từ file trên đĩa (MoveCollisionSafe cũng giữ yyyymm từ rel).
+	// Preserve original date: read mtime from the file on disk (MoveCollisionSafe also preserves yyyymm from rel).
 	var mtime time.Time
 	if fi, _, serr := d.store.Stat(rel); serr == nil {
 		mtime = fi.ModTime()
@@ -471,51 +473,51 @@ func (d *Dashboard) TrashRestore(w http.ResponseWriter, r *http.Request) {
 
 	res, err := d.store.MoveCollisionSafe(rel, "photos", mtime)
 	if err != nil {
-		d.logger.Error("khôi phục file khỏi thùng rác lỗi", "err", err, "rel", rel)
-		http.Error(w, "khôi phục lỗi", http.StatusInternalServerError)
+		d.logger.Error("failed to restore file from recycle bin", "err", err, "rel", rel)
+		http.Error(w, "restore failed", http.StatusInternalServerError)
 		return
 	}
 	if err := d.pg.SetTrashState(ctx, rel, res.RelPath, false, nil); err != nil {
-		d.logger.Error("cập nhật trạng thái khôi phục trong DB lỗi", "err", err, "rel", rel, "new", res.RelPath)
+		d.logger.Error("failed to update restored state in DB", "err", err, "rel", rel, "new", res.RelPath)
 	}
-	d.logger.Info("đã khôi phục file khỏi thùng rác", "từ", rel, "đến", res.RelPath)
+	d.logger.Info("restored file from recycle bin", "from", rel, "to", res.RelPath)
 	http.Redirect(w, r, "/dashboard?view=trash", http.StatusSeeOther)
 }
 
-// Thumb phục vụ GET /thumb?path=... — thumbnail JPEG (cao 360px) cho ảnh JPEG/PNG.
+// Thumb serves GET /thumb?path=... — JPEG thumbnail (360px height) for JPEG/PNG images.
 //
-// Chống quá tải:
-//   - Cache trên đĩa (.thumbs/): mỗi ảnh chỉ decode MỘT lần, các lần xem sau
-//     đọc file nhỏ có sẵn.
-//   - Semaphore: tối đa thumbConcurrency decode cùng lúc; request khác xếp hàng
-//     và tự huỷ nếu trình duyệt bỏ request (cuộn qua).
-//   - DecodeConfig trước: từ chối ảnh quá thumbMaxPixels trước khi cấp phát RAM.
+// Overload protection:
+//   - Disk cache (.thumbs/): each image is decoded ONCE; subsequent views read
+//     the small cached file.
+//   - Semaphore: at most thumbConcurrency concurrent decodes; other requests queue
+//     and abort if the browser cancels the request (scrolled past).
+//   - DecodeConfig first: rejects images exceeding thumbMaxPixels before allocating RAM.
 func (d *Dashboard) Thumb(w http.ResponseWriter, r *http.Request) {
 	rel := r.URL.Query().Get("path")
 	if rel == "" {
-		http.Error(w, "thiếu path", http.StatusBadRequest)
+		http.Error(w, "missing path", http.StatusBadRequest)
 		return
 	}
 	d.serveThumb(w, r, rel)
 }
 
-// CanThumb cho biết có tạo được preview cho MIME này không (WebDAV dùng để báo
-// nc:has-preview cho app).
+// CanThumb reports whether a preview can be generated for this MIME type
+// (used by WebDAV to advertise nc:has-preview to the app).
 func (d *Dashboard) CanThumb(mime string) bool { return d.canThumb(mime) }
 
-// Preview phục vụ GET /index.php/core/preview?fileId=... — endpoint preview của
-// Nextcloud mà app iOS gọi cho lưới ảnh. fileId là id ảnh trong DB (oc:fileid
-// trong PROPFIND/SEARCH). Trả thumbnail đã cache (cao 360px); x/y/a/mode của
-// app được bỏ qua — app tự co giãn/cắt khi hiển thị.
+// Preview serves GET /index.php/core/preview?fileId=... — the Nextcloud preview
+// endpoint called by the iOS app for photo grids. fileId is the photo ID in the DB
+// (oc:fileid in PROPFIND/SEARCH). Returns the cached thumbnail (360px height);
+// the app's x/y/a/mode parameters are ignored — the app scales/crops on display.
 func (d *Dashboard) Preview(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.URL.Query().Get("fileId"), 10, 64)
 	if err != nil || id <= 0 {
-		http.Error(w, "thiếu fileId", http.StatusBadRequest)
+		http.Error(w, "missing fileId", http.StatusBadRequest)
 		return
 	}
 	p, err := d.pg.GetByID(r.Context(), id)
 	if err != nil {
-		d.logger.Error("tra ảnh cho preview lỗi", "fileId", id, "err", err)
+		d.logger.Error("failed to look up photo for preview", "fileId", id, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -523,14 +525,14 @@ func (d *Dashboard) Preview(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	// ETag theo nội dung để app cache được (gửi If-None-Match lần sau → 304).
+	// Content-based ETag so the app can cache previews (sends If-None-Match next time → 304).
 	if len(p.SHA256) >= 16 {
 		w.Header().Set("ETag", `"`+p.SHA256[:16]+`"`)
 	}
 	d.serveThumb(w, r, p.RelPath)
 }
 
-// serveThumb trả thumbnail của rel: đọc cache, chưa có thì sinh (giới hạn đồng thời).
+// serveThumb serves the thumbnail for rel: reads from cache, or generates it (concurrency-limited).
 func (d *Dashboard) serveThumb(w http.ResponseWriter, r *http.Request, rel string) {
 	fi, srcAbs, err := d.store.Stat(rel)
 	if err != nil || fi.IsDir() {
@@ -545,11 +547,11 @@ func (d *Dashboard) serveThumb(w http.ResponseWriter, r *http.Request, rel strin
 
 	mime := mimeByExt(rel)
 	if !d.canThumb(mime) {
-		http.Error(w, "định dạng không có thumbnail", http.StatusUnsupportedMediaType)
+		http.Error(w, "format does not support thumbnails", http.StatusUnsupportedMediaType)
 		return
 	}
 
-	// Chờ lượt decode; huỷ ngay nếu client đã bỏ request.
+	// Wait for a decode slot; abort immediately if the client cancelled the request.
 	select {
 	case d.thumbSem <- struct{}{}:
 		defer func() { <-d.thumbSem }()
@@ -557,7 +559,7 @@ func (d *Dashboard) serveThumb(w http.ResponseWriter, r *http.Request, rel strin
 		return
 	}
 
-	// Trong lúc chờ, một request khác có thể đã sinh xong thumbnail này.
+	// While waiting, another request may have finished generating this thumbnail.
 	if d.serveCachedThumb(w, r, cacheRel) {
 		return
 	}
@@ -566,15 +568,15 @@ func (d *Dashboard) serveThumb(w http.ResponseWriter, r *http.Request, rel strin
 	defer cancel()
 	if err := d.ensureThumb(ctx, rel, srcAbs, mime, fi, false); err != nil {
 		if r.Context().Err() != nil {
-			return // client đã bỏ request (cuộn qua)
+			return // client cancelled request (scrolled past)
 		}
 		if errors.Is(err, errThumbTooLarge) {
-			d.logger.Warn("bỏ qua thumbnail ảnh quá lớn", "rel", rel)
-			http.Error(w, "ảnh quá lớn", http.StatusRequestEntityTooLarge)
+			d.logger.Warn("skipping thumbnail for oversized image", "rel", rel)
+			http.Error(w, "image too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		d.logger.Warn("tạo thumbnail lỗi", "rel", rel, "err", err)
-		http.Error(w, "không tạo được thumbnail", http.StatusUnsupportedMediaType)
+		d.logger.Warn("failed to generate thumbnail", "rel", rel, "err", err)
+		http.Error(w, "failed to generate thumbnail", http.StatusUnsupportedMediaType)
 		return
 	}
 	if !d.serveCachedThumb(w, r, cacheRel) {
@@ -582,8 +584,8 @@ func (d *Dashboard) serveThumb(w http.ResponseWriter, r *http.Request, rel strin
 	}
 }
 
-// renderThumb decode ảnh gốc, thu nhỏ về cao thumbHeight, xoay theo EXIF
-// Orientation, trả JPEG đã encode.
+// renderThumb decodes the original image, scales it down to thumbHeight, applies
+// EXIF Orientation, and returns the encoded JPEG bytes.
 func (d *Dashboard) renderThumb(rel string) ([]byte, error) {
 	f, err := d.store.Open(rel)
 	if err != nil {
@@ -591,7 +593,7 @@ func (d *Dashboard) renderThumb(rel string) ([]byte, error) {
 	}
 	defer f.Close()
 
-	// Đọc header kích thước + EXIF trước — rẻ, không decode pixel.
+	// Read dimension header + EXIF first — cheap, no pixel decoding.
 	cfg, _, orientation, err := imageMeta(f)
 	if err != nil {
 		return nil, err
@@ -605,8 +607,8 @@ func (d *Dashboard) renderThumb(rel string) ([]byte, error) {
 		return nil, err
 	}
 
-	// Tính kích thước theo hướng HIỂN THỊ, rồi scale ở hướng lưu trữ và xoay
-	// sau cùng (xoay trên ảnh nhỏ thì rẻ).
+	// Compute size in DISPLAY orientation, then scale in storage orientation and
+	// rotate last (rotating the small thumbnail is cheap).
 	swap := swapsAxes(orientation)
 	dispW, dispH := cfg.Width, cfg.Height
 	if swap {
@@ -619,8 +621,8 @@ func (d *Dashboard) renderThumb(rel string) ([]byte, error) {
 	}
 
 	scaled := image.NewRGBA(image.Rect(0, 0, pw, ph))
-	// ApproxBiLinear nhanh hơn CatmullRom nhiều lần; ở cỡ thumbnail khác biệt
-	// chất lượng gần như không thấy. draw.Src để PNG trong suốt không thành đen.
+	// ApproxBiLinear is many times faster than CatmullRom with negligible quality
+	// difference at thumbnail size. draw.Src prevents transparent PNGs from turning black.
 	draw.ApproxBiLinear.Scale(scaled, scaled.Bounds(), src, src.Bounds(), draw.Src, nil)
 	out := applyOrientation(scaled, orientation)
 
@@ -631,8 +633,8 @@ func (d *Dashboard) renderThumb(rel string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// thumbSize tính kích thước thumbnail: cao thumbHeight, rộng tối đa
-// thumbMaxWidth, không phóng to ảnh nhỏ.
+// thumbSize computes thumbnail dimensions: height thumbHeight, max width
+// thumbMaxWidth, without upscaling small images.
 func thumbSize(w, h int) (int, int) {
 	s := float64(thumbHeight) / float64(h)
 	if float64(w)*s > thumbMaxWidth {
@@ -644,7 +646,7 @@ func thumbSize(w, h int) (int, int) {
 	return max(1, int(math.Round(float64(w)*s))), max(1, int(math.Round(float64(h)*s)))
 }
 
-// serveCachedThumb trả thumbnail đã cache nếu có. Trả false nếu chưa có cache.
+// serveCachedThumb serves the cached thumbnail if present. Returns false on cache miss.
 func (d *Dashboard) serveCachedThumb(w http.ResponseWriter, r *http.Request, cacheRel string) bool {
 	cf, err := d.store.Open(cacheRel)
 	if err != nil {
@@ -661,20 +663,20 @@ func (d *Dashboard) serveCachedThumb(w http.ResponseWriter, r *http.Request, cac
 	return true
 }
 
-// thumbCacheRel tính đường dẫn cache cho thumbnail của rel. Khoá gồm rel + size
-// + mtime nên file đổi nội dung/di chuyển sẽ sinh thumbnail mới. Chia thư mục con
-// theo 2 ký tự đầu để tránh một thư mục chứa hàng chục nghìn file.
+// thumbCacheRel computes the cache path for rel's thumbnail. The key includes
+// rel + size + mtime so modified or moved files generate a new thumbnail.
+// Sharded into subdirectories by the first 2 hex chars to avoid tens of thousands of files in one dir.
 func thumbCacheRel(rel string, fi os.FileInfo) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%d", thumbCacheVer, rel, fi.Size(), fi.ModTime().UnixNano())))
 	key := hex.EncodeToString(sum[:16])
 	return thumbCacheDir + "/" + key[:2] + "/" + key + ".jpg"
 }
 
-// Media phục vụ GET /media?path=... — trả file gốc (xem full-res / tải video).
+// Media serves GET /media?path=... — streams the original file (full-res viewing / video download).
 func (d *Dashboard) Media(w http.ResponseWriter, r *http.Request) {
 	rel := r.URL.Query().Get("path")
 	if rel == "" {
-		http.Error(w, "thiếu path", http.StatusBadRequest)
+		http.Error(w, "missing path", http.StatusBadRequest)
 		return
 	}
 	fi, _, err := d.store.Stat(rel)
@@ -696,10 +698,10 @@ func isThumbnailable(mime string) bool {
 	return strings.EqualFold(mime, "image/jpeg") || strings.EqualFold(mime, "image/png")
 }
 
-// isRecyclebinRel xác nhận rel sau khi làm sạch (giống storage.safeJoin) vẫn có
-// segment cấp cao nhất là "recyclebin". Chống bypass kiểu
-// "recyclebin/../photos/202303/x.jpg": HasPrefix lọt nhưng filepath.Clean đưa nó
-// về "photos/..." — một bản gốc còn sống, KHÔNG nằm trong thùng rác.
+// isRecyclebinRel verifies that rel, after cleaning (matching storage.safeJoin),
+// still has "recyclebin" as its top-level segment. Prevents bypasses like
+// "recyclebin/../photos/202303/x.jpg": HasPrefix would pass, but filepath.Clean
+// resolves it to "photos/..." — a live original file NOT in the recycle bin.
 func isRecyclebinRel(rel string) bool {
 	clean := filepath.Clean("/" + strings.ReplaceAll(rel, "\\", "/"))
 	clean = strings.TrimPrefix(clean, "/")

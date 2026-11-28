@@ -1,6 +1,6 @@
-// Package webdav cài WebDAV đủ để app Nextcloud auto-upload ảnh:
-// PROPFIND, MKCOL, PUT, MOVE, DELETE trên /remote.php/dav/files/<user>/...
-// và chunked upload v2 trên /remote.php/dav/uploads/<user>/... (file chunk.go).
+// Package webdav implements the WebDAV subset required for Nextcloud auto-upload:
+// PROPFIND, MKCOL, PUT, MOVE, DELETE under /remote.php/dav/files/<user>/...
+// and chunked upload v2 under /remote.php/dav/uploads/<user>/... (see chunk.go).
 package webdav
 
 import (
@@ -24,29 +24,29 @@ import (
 	"github.com/hotroso/photovault/internal/store"
 )
 
-// Handler phục vụ các method WebDAV.
+// Handler serves WebDAV requests.
 type Handler struct {
 	cfg     *config.Config
 	store   *storage.Storage
 	pg      *store.Postgres
 	logger  *slog.Logger
-	filesNS string // tiền tố "/remote.php/dav/files/<user>"
+	filesNS string // prefix "/remote.php/dav/files/<user>"
 
-	// dedupMu tuần tự hoá bước "tra hash → đặt file → ghi index". Không khoá thì
-	// hai file giống hệt upload song song (app chạy tới 5 luồng) cùng thấy hash
-	// chưa tồn tại và cả hai vào photos/. Bước stream dữ liệu (StageTemp) nằm
-	// NGOÀI khoá nên upload vẫn song song; phần trong khoá chỉ vài mili-giây.
+	// dedupMu serializes the "lookup hash -> finalize file -> write index" critical section.
+	// Without it, two identical files uploaded concurrently (the app runs up to 5 workers)
+	// would both miss the hash lookup and land in photos/. Streaming data (StageTemp) stays
+	// outside the lock so uploads remain concurrent; the locked section takes only a few ms.
 	dedupMu sync.Mutex
 
-	// hasPreview cho biết có tạo được preview cho một MIME không (do dashboard
-	// cung cấp, vì bộ sinh thumbnail nằm ở đó). nil = không có preview.
+	// hasPreview reports whether a preview can be generated for a given MIME type
+	// (provided by dashboard, where thumbnail generation lives). nil means no previews.
 	hasPreview func(mime string) bool
 }
 
-// SetPreviewSupport gắn hàm kiểm tra preview để PROPFIND/SEARCH báo nc:has-preview.
+// SetPreviewSupport registers a predicate used by PROPFIND/SEARCH to populate nc:has-preview.
 func (h *Handler) SetPreviewSupport(f func(mime string) bool) { h.hasPreview = f }
 
-// NewHandler tạo WebDAV handler.
+// NewHandler creates a WebDAV handler.
 func NewHandler(cfg *config.Config, st *storage.Storage, pg *store.Postgres, logger *slog.Logger) *Handler {
 	return &Handler{
 		cfg:     cfg,
@@ -57,7 +57,7 @@ func NewHandler(cfg *config.Config, st *storage.Storage, pg *store.Postgres, log
 	}
 }
 
-// ServeFiles điều phối các method trên không gian files/.
+// ServeFiles dispatches WebDAV methods under the files/ namespace.
 func (h *Handler) ServeFiles(w http.ResponseWriter, r *http.Request) {
 	rel := h.relFromFiles(r.URL.Path)
 	switch r.Method {
@@ -74,12 +74,12 @@ func (h *Handler) ServeFiles(w http.ResponseWriter, r *http.Request) {
 	case "HEAD", "GET":
 		h.get(w, r, rel)
 	case "REPORT":
-		// App dùng REPORT oc:filter-files để lấy danh sách yêu thích. Server không
-		// có tính năng yêu thích → trả danh sách rỗng thay vì 405.
+		// The app uses REPORT oc:filter-files to query favorites. Favorites are not
+		// supported, so return an empty multistatus instead of 405.
 		writeMultistatus(w, h.logger, newMultistatus())
 	case "PROPPATCH":
-		// App đặt thuộc tính (yêu thích, live photo...). Không lưu, nhưng báo thành
-		// công để app không coi là lỗi và thử lại.
+		// The app sets custom properties (favorites, live photos, etc.). We do not
+		// persist them, but return 200 OK so the app does not treat it as an error and retry.
 		ms := newMultistatus()
 		ms.Responses = append(ms.Responses, davResponse{
 			Href:     r.URL.Path,
@@ -91,15 +91,15 @@ func (h *Handler) ServeFiles(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// relFromFiles tách phần đường dẫn tương đối sau /remote.php/dav/files/<user>.
-// Kết quả luôn có tiền tố "<user>/" để lưu dưới DataDir/<user>/...
+// relFromFiles extracts the relative path after /remote.php/dav/files/.
+// The result always starts with "<user>" so paths map cleanly under DataDir/<user>/...
 func (h *Handler) relFromFiles(urlPath string) string {
 	p := strings.TrimPrefix(urlPath, "/remote.php/dav/files/")
 	p = strings.Trim(p, "/")
 	if p == "" {
 		return h.cfg.User
 	}
-	// p đã bắt đầu bằng "<user>/..." (hoặc chỉ "<user>")
+	// p already starts with "<user>/..." (or just "<user>")
 	return p
 }
 
@@ -123,8 +123,8 @@ type davPropstat struct {
 	Status string  `xml:"d:status"`
 }
 
-// davProp là các thuộc tính trả cho app. Tên kèm tiền tố (d:/oc:/nc:) ghi
-// nguyên văn vì app iOS (SwiftyXMLParser) tra cứu đúng các tên có tiền tố này.
+// davProp defines the properties returned to the app. Explicit namespace prefixes (d:/oc:/nc:)
+// are preserved verbatim because the iOS app (SwiftyXMLParser) looks up those exact prefixed names.
 type davProp struct {
 	DisplayName   string        `xml:"d:displayname,omitempty"`
 	ResourceType  *resourceType `xml:"d:resourcetype"`
@@ -132,8 +132,8 @@ type davProp struct {
 	ContentType   string        `xml:"d:getcontenttype,omitempty"`
 	LastModified  string        `xml:"d:getlastmodified,omitempty"`
 	ETag          string        `xml:"d:getetag,omitempty"`
-	// oc:id là khoá chính của file trong DB của app; oc:fileid dùng để gọi
-	// /index.php/core/preview?fileId=. Thiếu hai trường này app không xem được ảnh.
+	// oc:id is the primary key in the app's local DB; oc:fileid is used to request
+	// /index.php/core/preview?fileId=. Without both fields the app cannot display photos.
 	ID          string `xml:"oc:id,omitempty"`
 	FileID      string `xml:"oc:fileid,omitempty"`
 	Permissions string `xml:"oc:permissions,omitempty"`
@@ -142,25 +142,24 @@ type davProp struct {
 	UploadTime  int64  `xml:"nc:upload_time,omitempty"`
 }
 
-// instanceID ghép sau fileid để tạo oc:id (giống Nextcloud: "%08d" + instanceid).
+// instanceID is appended to fileid to form oc:id (matching Nextcloud's "%08d" + instanceid format).
 const instanceID = "ocpvault1"
 
-// dirFileIDBase tách không gian id của thư mục ảo khỏi id ảnh (id ảnh là
-// identity của Postgres, nhỏ hơn nhiều).
+// dirFileIDBase separates virtual directory IDs from photo IDs (which come from
+// Postgres identity sequences and are much smaller).
 const dirFileIDBase = 2_000_000_000
 
 func ocID(fileID int64) string { return fmt.Sprintf("%08d%s", fileID, instanceID) }
 
-// dirFileID tạo id ổn định cho một thư mục ảo từ đường dẫn logic.
+// dirFileID derives a stable ID for a virtual directory from its logical path.
 func dirFileID(logical string) int64 {
 	f := fnv.New32a()
 	_, _ = f.Write([]byte(strings.Trim(logical, "/")))
 	return dirFileIDBase + int64(f.Sum32()%1_000_000_000)
 }
 
-// davHref tạo href WebDAV cho một đường dẫn logic ("me/Photos/a b.jpg"), mã
-// hoá từng đoạn. Thư mục kết thúc bằng "/" (app nhận diện thư mục gốc bằng
-// href "/remote.php/dav/files/<user>/").
+// davHref builds a percent-encoded WebDAV href for a logical path (e.g. "me/Photos/a b.jpg").
+// Directories end with "/" (the app identifies the root folder by "/remote.php/dav/files/<user>/").
 func davHref(logical string, dir bool) string {
 	segs := strings.Split(strings.Trim(logical, "/"), "/")
 	for i, s := range segs {
@@ -195,22 +194,21 @@ func (h *Handler) propfind(w http.ResponseWriter, r *http.Request, rel string) {
 	ctx := r.Context()
 	rel = strings.Trim(rel, "/")
 
-	// M2 — ánh xạ hai chiều: cây thư mục trả cho app được dựng từ logical_path
-	// trong DB, KHÔNG đọc cây thư mục vật lý (file thật nằm ở photos/<yyyymm>/).
+	// M2 bidirectional mapping: the directory tree served to the app is built from
+	// logical_path in Postgres, NOT by scanning physical directories (files live in photos/<yyyymm>/).
 
-	// (1) rel trỏ tới một FILE đã upload? → trả metadata thật của file đó.
+	// (1) Does rel point to an uploaded file? Return its real metadata.
 	if ph, err := h.pg.GetByLogicalPath(ctx, rel); err == nil && ph != nil {
 		ms.Responses = append(ms.Responses, h.responseForPhoto(davHref(rel, false), ph))
 		writeMultistatus(w, h.logger, ms)
 		return
 	}
 
-	// (2) rel là một THƯ MỤC: trả chính nó + (nếu Depth≥1) các con trực tiếp.
-	// Danh sách hậu duệ dùng cả để tính ETag thư mục: ETag đổi khi có ảnh mới,
-	// nhờ đó app biết cần tải lại danh sách.
+	// (2) Otherwise treat rel as a directory: return itself plus direct children (when Depth >= 1).
+	// Descendants are also hashed into directory ETags so the app detects changes and refreshes.
 	descendants, err := h.pg.ListByLogicalPrefix(ctx, rel+"/", 50000)
 	if err != nil {
-		h.logger.Warn("PROPFIND liệt kê con lỗi", "rel", rel, "err", err)
+		h.logger.Warn("PROPFIND list descendants failed", "rel", rel, "err", err)
 	}
 	selfTag, subTags := dirETags(rel, descendants)
 	ms.Responses = append(ms.Responses, dirResponse(rel, selfTag))
@@ -229,8 +227,8 @@ func (h *Handler) propfind(w http.ResponseWriter, r *http.Request, rel string) {
 	writeMultistatus(w, h.logger, ms)
 }
 
-// dirETags tính ETag cho thư mục dir và cho từng thư mục con trực tiếp, từ
-// danh sách hậu duệ (logical_path + sha256). Thêm/xoá/đổi tên ảnh → ETag đổi.
+// dirETags computes ETags for dir and each direct subdirectory from the descendant
+// list (logical_path + sha256). Adding, deleting, or renaming a photo changes the ETag.
 func dirETags(dir string, photos []store.Photo) (string, map[string]string) {
 	prefix := strings.TrimSuffix(dir, "/") + "/"
 	self := fnv.New64a()
@@ -258,17 +256,16 @@ func dirETags(dir string, photos []store.Photo) (string, map[string]string) {
 	return fmt.Sprintf("%016x", self.Sum64()), out
 }
 
-// childEntry là một mục con trực tiếp của thư mục logic đang PROPFIND.
+// childEntry represents a direct child of the logical directory being queried by PROPFIND.
 type childEntry struct {
 	name  string
 	isDir bool
-	photo *store.Photo // chỉ có khi isDir=false
+	photo *store.Photo // set only when isDir is false
 }
 
-// immediateChildren rút các con TRỰC TIẾP của thư mục logic dir từ danh sách ảnh
-// có logical_path bắt đầu bằng "dir/". Mỗi logical_path "dir/<seg>/..." với phần
-// còn lại nhiều segment → sinh một thư mục con "<seg>" (gộp trùng); nếu phần còn
-// lại đúng một segment → là file "<seg>".
+// immediateChildren extracts direct children of logical directory dir from photos whose
+// logical_path starts with "dir/". A multi-segment remainder "dir/<seg>/..." yields a
+// deduplicated subdirectory "<seg>"; a single-segment remainder yields a file "<seg>".
 func immediateChildren(dir string, photos []store.Photo) []childEntry {
 	dir = strings.TrimSuffix(dir, "/")
 	prefix := dir + "/"
@@ -284,35 +281,35 @@ func immediateChildren(dir string, photos []store.Photo) []childEntry {
 			continue
 		}
 		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
-			// Còn nhiều segment → con là một thư mục trung gian.
+			// Multiple segments remain -> intermediate subdirectory.
 			seg := rest[:idx]
 			if seg != "" && !seenDir[seg] {
 				seenDir[seg] = true
 				out = append(out, childEntry{name: seg, isDir: true})
 			}
 		} else {
-			// Đúng một segment → là file.
+			// Single segment -> direct file child.
 			out = append(out, childEntry{name: rest, isDir: false, photo: &photos[i]})
 		}
 	}
 	return out
 }
 
-// writeMultistatus phát 207 Multi-Status kèm body XML.
+// writeMultistatus writes a 207 Multi-Status response with the encoded XML body.
 func writeMultistatus(w http.ResponseWriter, logger *slog.Logger, ms multistatus) {
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	w.WriteHeader(http.StatusMultiStatus) // 207
 	_, _ = w.Write([]byte(xml.Header))
 	enc := xml.NewEncoder(w)
 	if err := enc.Encode(ms); err != nil {
-		logger.Error("encode PROPFIND lỗi", "err", err)
+		logger.Error("encode PROPFIND response failed", "err", err)
 	}
 }
 
-// dirResponse tạo một entry collection (thư mục) cho PROPFIND. Thư mục trong
-// không gian files/<user>/... là ẢO — dựng từ logical_path trong DB, không cần
-// thư mục vật lý. Nếu DB chưa có gì khớp, đây vẫn là collection rỗng hợp lệ (M1)
-// để app chấp nhận thư mục đích trước khi upload.
+// dirResponse builds a collection entry for PROPFIND. Directories under files/<user>/...
+// are virtual (derived from logical_path in Postgres, requiring no directory on disk).
+// Even when empty in DB, returning a valid empty collection (M1) lets the app accept the
+// destination folder before uploading.
 func dirResponse(logical, etag string) davResponse {
 	var zero int64
 	id := dirFileID(logical)
@@ -334,7 +331,7 @@ func dirResponse(logical, etag string) davResponse {
 	}
 }
 
-// responseForPhoto dựng davResponse cho một file từ bản ghi DB (không stat đĩa).
+// responseForPhoto builds a davResponse for a file from its DB record without statting disk.
 func (h *Handler) responseForPhoto(href string, ph *store.Photo) davResponse {
 	size := ph.Size
 	name := ph.OriginalName
@@ -367,7 +364,7 @@ func (h *Handler) responseForPhoto(href string, ph *store.Photo) davResponse {
 	}
 }
 
-// etagOfHash tạo ETag ổn định từ sha256 (16 ký tự đầu là đủ phân biệt).
+// etagOfHash builds a stable ETag from a SHA-256 hex digest (first 16 chars suffice).
 func etagOfHash(sha string) string {
 	if len(sha) >= 16 {
 		return sha[:16]
@@ -378,58 +375,56 @@ func etagOfHash(sha string) string {
 // ---- MKCOL ----
 
 func (h *Handler) mkcol(w http.ResponseWriter, r *http.Request, rel string) {
-	// M1 — WebDAV ảo: app tạo thư mục đích (vd me/, me/InstantUpload) trước khi
-	// upload, nhưng file thật đi vào photos/<yyyymm>/ nên KHÔNG cần tạo thư mục
-	// vật lý tương ứng (tránh rác thư mục me/ trên đĩa). Luôn báo 201 thành công.
+	// M1 virtual WebDAV: the app creates destination folders (e.g. me/, me/InstantUpload)
+	// before uploading, while physical files go to photos/<yyyymm>/. No physical directory
+	// is created (avoiding empty me/ folders on disk); always return 201 Created.
 	w.WriteHeader(http.StatusCreated) // 201
 }
 
-// ---- PUT (ảnh nhỏ, upload trực tiếp) ----
+// ---- PUT (small files, direct upload) ----
 
 func (h *Handler) put(w http.ResponseWriter, r *http.Request, rel string) {
-	// Ngày gốc: X-OC-Mtime nếu có, nếu không suy từ tên file do app đặt
-	// ("YY-MM-DD HH-MM-SS ...") để yyyymm/taken_at phản ánh NGÀY CHỤP, không
-	// phải ngày upload.
+	// Original date: prefer X-OC-Mtime, falling back to the app-generated filename
+	// ("YY-MM-DD HH-MM-SS ...") so yyyymm and taken_at reflect capture time, not upload time.
 	mtime := originalDate(parseOCMtime(r.Header.Get("X-OC-Mtime")), path.Base(rel))
 	expected := int64(-1)
 	if r.ContentLength > 0 {
 		expected = r.ContentLength
 	}
 
-	// Stage trước (hash một lần) rồi quyết định photos/ hay recyclebin/ theo dedup.
+	// Stage first (single-pass hash), then route to photos/ or recyclebin/ via deduplication.
 	staged, err := h.store.StageTemp(r.Body, expected)
 	if err != nil {
-		h.logger.Error("PUT stage lỗi", "rel", rel, "err", err)
+		h.logger.Error("PUT stage failed", "rel", rel, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
 	res, _, fileID, err := h.storeWithDedup(r.Context(), staged, path.Base(rel), mtime, rel)
 	if err != nil {
-		// storeWithDedup đã RemoveStaged ở nhánh lỗi finalize.
-		h.logger.Error("PUT lưu lỗi", "rel", rel, "err", err)
+		// storeWithDedup already calls RemoveStaged on finalize failure.
+		h.logger.Error("PUT store failed", "rel", rel, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
 	setUploadHeaders(w, fileID, res.SHA256)
 	w.WriteHeader(http.StatusCreated) // 201
-	h.logger.Info("đã lưu ảnh", "rel", res.RelPath, "size", res.Size, "sha256", res.SHA256[:12])
+	h.logger.Info("saved photo", "rel", res.RelPath, "size", res.Size, "sha256", res.SHA256[:12])
 }
 
-// storeWithDedup hoàn tất một file đã stage: tra hash toàn cục để quyết định
-// đưa vào photos/ (bản gốc) hay recyclebin/ (bản trùng, is_trash=true, dup_of=gốc).
-// Luôn trả về *Result khi không lỗi; dup=true nếu là bản trùng. Dù dedup hay
-// không, một lỗi DB tra cứu KHÔNG bao giờ chặn backup — khi đó coi như không trùng.
-// fileID là id trả cho app (OC-FileId): với bản trùng là id BẢN GỐC, vì đó là
-// file app sẽ thấy khi duyệt server.
+// storeWithDedup finalizes a staged file by checking the global hash index: originals go to
+// photos/ and duplicates go to recyclebin/ (is_trash=true, dup_of=original ID).
+// Returns (*Result, dup, fileID, err). A DB lookup error never blocks backup — it falls back
+// to treating the file as non-duplicate. fileID is returned via OC-FileId; for duplicates it
+// is the original's ID, since that is the file visible when browsing the server.
 func (h *Handler) storeWithDedup(ctx context.Context, staged *storage.StageResult, baseName string, mtime time.Time, logicalPath string) (res *storage.Result, dup bool, fileID int64, err error) {
 	h.dedupMu.Lock()
 	defer h.dedupMu.Unlock()
 
 	existing, err := h.pg.GetBySHA256(ctx, staged.SHA256)
 	if err != nil {
-		h.logger.Warn("tra cứu hash thất bại, coi như không trùng", "hash", staged.SHA256[:12], "err", err)
+		h.logger.Warn("hash lookup failed, treating as non-duplicate", "hash", staged.SHA256[:12], "err", err)
 		existing = nil
 	}
 
@@ -441,7 +436,7 @@ func (h *Handler) storeWithDedup(ctx context.Context, staged *storage.StageResul
 		}
 		dupOf := existing.ID
 		h.indexPhoto(ctx, res, mtime, true, &dupOf, logicalPath)
-		h.logger.Warn("phát hiện trùng → đưa vào thùng rác", "hash", staged.SHA256[:12], "rel", res.RelPath, "gốc", existing.RelPath)
+		h.logger.Warn("duplicate detected, moved to recyclebin", "hash", staged.SHA256[:12], "rel", res.RelPath, "original", existing.RelPath)
 		return res, true, existing.ID, nil
 	}
 
@@ -454,23 +449,22 @@ func (h *Handler) storeWithDedup(ctx context.Context, staged *storage.StageResul
 	return res, false, id, nil
 }
 
-// ---- MOVE (đổi tên / di chuyển trong files/) ----
+// ---- MOVE (rename / move within files/) ----
 
 func (h *Handler) move(w http.ResponseWriter, r *http.Request, rel string) {
 	dest := destRelFromHeader(r.Header.Get("Destination"))
 	if dest == "" {
-		http.Error(w, "thiếu Destination", http.StatusBadRequest)
+		http.Error(w, "missing Destination header", http.StatusBadRequest)
 		return
 	}
 	ctx := r.Context()
 
-	// M2: MOVE theo đường dẫn logic. File vật lý nằm ở photos/<yyyymm>/ theo ngày
-	// gốc, ĐỘC LẬP với tên/thư mục logic, nên đổi tên/di chuyển trong không gian
-	// app CHỈ cần cập nhật ánh xạ logic (logical_path + original_name) — không
-	// động tới file trên đĩa. Giữ nguyên nguyên tắc file-là-nguồn-chân-lý.
+	// M2: MOVE operates on logical paths. Physical files live in photos/<yyyymm>/ by capture
+	// date, independent of logical folder/name, so renaming/moving in the app only updates
+	// the logical mapping (logical_path + original_name) without touching disk.
 	if ph, err := h.pg.GetByLogicalPath(ctx, rel); err == nil && ph != nil {
 		if uerr := h.pg.UpdateLogicalPath(ctx, ph.RelPath, dest, path.Base(dest)); uerr != nil {
-			h.logger.Warn("MOVE cập nhật ánh xạ logic lỗi", "rel", rel, "dest", dest, "err", uerr)
+			h.logger.Warn("MOVE update logical mapping failed", "rel", rel, "dest", dest, "err", uerr)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
@@ -485,19 +479,19 @@ func (h *Handler) move(w http.ResponseWriter, r *http.Request, rel string) {
 
 func (h *Handler) delete(w http.ResponseWriter, r *http.Request, rel string) {
 	ctx := r.Context()
-	// M2: DELETE theo đường dẫn logic. Tra DB → xoá file vật lý + bản ghi.
+	// M2: DELETE by logical path. Look up in DB, then remove physical file and index row.
 	if ph, err := h.pg.GetByLogicalPath(ctx, rel); err == nil && ph != nil {
 		if rerr := h.store.Remove(ph.RelPath); rerr != nil {
-			h.logger.Warn("xoá file vật lý lỗi", "rel", ph.RelPath, "err", rerr)
+			h.logger.Warn("failed to remove physical file", "rel", ph.RelPath, "err", rerr)
 		}
 		if derr := h.pg.DeletePhotoByRelPath(ctx, ph.RelPath); derr != nil {
-			h.logger.Warn("xoá bản ghi lỗi", "rel", ph.RelPath, "err", derr)
+			h.logger.Warn("failed to delete DB record", "rel", ph.RelPath, "err", derr)
 		}
 		w.WriteHeader(http.StatusNoContent) // 204
 		return
 	}
 
-	// Fallback: không có ánh xạ logic → thử xoá theo đường dẫn vật lý như cũ.
+	// Fallback: no logical mapping found -> attempt direct removal by physical path.
 	if err := h.store.Remove(rel); err != nil {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
@@ -508,8 +502,8 @@ func (h *Handler) delete(w http.ResponseWriter, r *http.Request, rel string) {
 // ---- GET / HEAD ----
 
 func (h *Handler) get(w http.ResponseWriter, r *http.Request, rel string) {
-	// M2: ánh xạ logic → vật lý. Tra DB theo logical_path để tìm file vật lý thật
-	// (photos/<yyyymm>/...), vì đường dẫn app dùng khác đường dẫn trên đĩa.
+	// M2: map logical -> physical path via Postgres (photos/<yyyymm>/...), since app paths
+	// differ from the on-disk layout.
 	physRel := rel
 	if ph, err := h.pg.GetByLogicalPath(r.Context(), rel); err == nil && ph != nil {
 		physRel = ph.RelPath
@@ -534,16 +528,16 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request, rel string) {
 	_, _ = io.Copy(w, f)
 }
 
-// indexPhoto ghi bản ghi vào Postgres (no-op nếu PG chưa cấu hình).
-// isTrash/dupOf đánh dấu bản trùng đã bị đưa vào thùng rác.
-// logicalPath là đường dẫn app nhìn thấy (M2), ví dụ "me/Photos/IMG_0001.jpg".
+// indexPhoto upserts a photo record into Postgres (no-op if Postgres is not configured).
+// isTrash and dupOf mark duplicate files placed in recyclebin/.
+// logicalPath is the app-facing path (M2), e.g. "me/Photos/IMG_0001.jpg".
 func (h *Handler) indexPhoto(ctx context.Context, res *storage.Result, mtime time.Time, isTrash bool, dupOf *int64, logicalPath string) int64 {
 	taken := mtime
 	if taken.IsZero() {
 		taken = time.Now()
 	}
-	// original_name lấy từ tên trong đường dẫn logic (tên app đặt), không phải
-	// tên vật lý (có thể bị thêm hậu tố hash chống trùng).
+	// Derive original_name from logicalPath (app-supplied name) rather than the physical
+	// filename (which may have a collision-avoidance hash suffix).
 	origName := path.Base(res.RelPath)
 	if logicalPath != "" {
 		origName = path.Base(logicalPath)
@@ -561,16 +555,16 @@ func (h *Handler) indexPhoto(ctx context.Context, res *storage.Result, mtime tim
 	}
 	id, err := h.pg.UpsertPhotoID(ctx, ph)
 	if err != nil {
-		h.logger.Warn("index Postgres thất bại", "rel", res.RelPath, "err", err)
+		h.logger.Warn("postgres index upsert failed", "rel", res.RelPath, "err", err)
 	}
 	return id
 }
 
-// setUploadHeaders ghi các header Nextcloud trả sau một upload thành công.
+// setUploadHeaders writes the Nextcloud response headers expected after a successful upload.
 //
-// QUAN TRỌNG: app iOS chỉ coi upload là thành công khi có OC-FileId. Thiếu nó,
-// app bỏ qua bước "đã upload" — không ghi nhận auto-upload (nên lần sau
-// upload lại từ đầu) và không bao giờ xoá ảnh khỏi máy ("xoá sau khi tải lên").
+// IMPORTANT: the iOS app only treats an upload as complete when OC-FileId is present.
+// Without it, the app skips marking the asset as uploaded (causing repeated re-uploads)
+// and never deletes local copies when "Delete after upload" is enabled.
 func setUploadHeaders(w http.ResponseWriter, fileID int64, sha string) {
 	etag := fmt.Sprintf("%q", etagOfHash(sha))
 	w.Header().Set("OC-ETag", etag)

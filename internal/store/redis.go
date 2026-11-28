@@ -9,13 +9,13 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Redis bọc client go-redis với prefix key riêng để không đụng dữ liệu Immich.
+// Redis wraps a go-redis client with a dedicated key prefix to avoid colliding with Immich data.
 type Redis struct {
 	client *redis.Client
 	prefix string
 }
 
-// NewRedis mở kết nối Redis. Addr rỗng → trả store no-op (M0–M1 không cần).
+// NewRedis connects to Redis. An empty addr returns a no-op store (optional for M0-M1).
 func NewRedis(ctx context.Context, addr, password string, db int, prefix string) (*Redis, error) {
 	if addr == "" {
 		return &Redis{prefix: prefix}, nil
@@ -44,7 +44,7 @@ func (r *Redis) key(parts ...string) string {
 	return k
 }
 
-// Close đóng client.
+// Close closes the underlying Redis client.
 func (r *Redis) Close() error {
 	if r.enabled() {
 		return r.client.Close()
@@ -52,18 +52,18 @@ func (r *Redis) Close() error {
 	return nil
 }
 
-var errNoRedis = errors.New("redis chưa cấu hình")
+var errNoRedis = errors.New("redis not configured")
 
 // ---- Login Flow v2: poll token ----
 
-// PollState là trạng thái một phiên login flow đang chờ.
+// PollState holds the state of a pending Login Flow v2 session.
 type PollState struct {
-	LoginToken string // token nhúng trong URL /login/v2/flow/{token}
-	Granted    bool   // user đã bấm "Grant access" chưa
-	AppPass    string // app password sinh ra khi granted
+	LoginToken string // token embedded in /login/v2/flow/{token}
+	Granted    bool   // whether the user has clicked "Grant access"
+	AppPass    string // app password generated upon grant
 }
 
-// SavePoll lưu trạng thái poll theo pollToken với TTL (spec Nextcloud: 20 phút).
+// SavePoll stores poll state keyed by pollToken with a TTL (Nextcloud spec: 20 minutes).
 func (r *Redis) SavePoll(ctx context.Context, pollToken string, st PollState, ttl time.Duration) error {
 	if !r.enabled() {
 		return errNoRedis
@@ -80,7 +80,7 @@ func (r *Redis) SavePoll(ctx context.Context, pollToken string, st PollState, tt
 	return r.client.Expire(ctx, key, ttl).Err()
 }
 
-// GetPoll đọc trạng thái poll. ok=false nếu token không tồn tại/hết hạn.
+// GetPoll reads poll state. Returns ok=false if the token does not exist or has expired.
 func (r *Redis) GetPoll(ctx context.Context, pollToken string) (PollState, bool, error) {
 	if !r.enabled() {
 		return PollState{}, false, errNoRedis
@@ -100,8 +100,8 @@ func (r *Redis) GetPoll(ctx context.Context, pollToken string) (PollState, bool,
 	}, true, nil
 }
 
-// FindPollByLoginToken tìm pollToken tương ứng với một loginToken (dùng ở trang grant).
-// Quét theo prefix — chấp nhận được vì LAN 1-user, số phiên rất ít.
+// FindPollByLoginToken finds the pollToken associated with a loginToken (used on the grant page).
+// Scanning by prefix is acceptable for a single-user LAN setup with very few active sessions.
 func (r *Redis) FindPollByLoginToken(ctx context.Context, loginToken string) (string, PollState, bool, error) {
 	if !r.enabled() {
 		return "", PollState{}, false, errNoRedis
@@ -128,7 +128,7 @@ func (r *Redis) FindPollByLoginToken(ctx context.Context, loginToken string) (st
 	return "", PollState{}, false, nil
 }
 
-// DeletePoll xoá một phiên poll sau khi đã trả credentials (spec: 200 chỉ một lần).
+// DeletePoll removes a poll session after credentials have been returned (spec: 200 only once).
 func (r *Redis) DeletePoll(ctx context.Context, pollToken string) error {
 	if !r.enabled() {
 		return errNoRedis
@@ -138,7 +138,7 @@ func (r *Redis) DeletePoll(ctx context.Context, pollToken string) error {
 
 // ---- App password ----
 
-// SaveAppPassword lưu app password hợp lệ (không TTL — sống tới khi thu hồi).
+// SaveAppPassword persists a valid app password (no TTL; valid until revoked).
 func (r *Redis) SaveAppPassword(ctx context.Context, appPass, loginName string) error {
 	if !r.enabled() {
 		return errNoRedis
@@ -146,7 +146,7 @@ func (r *Redis) SaveAppPassword(ctx context.Context, appPass, loginName string) 
 	return r.client.Set(ctx, r.key("apppass", appPass), loginName, 0).Err()
 }
 
-// CheckAppPassword trả loginName nếu app password hợp lệ, ok=false nếu không.
+// CheckAppPassword returns loginName if appPass is valid, or ok=false otherwise.
 func (r *Redis) CheckAppPassword(ctx context.Context, appPass string) (string, bool, error) {
 	if !r.enabled() {
 		return "", false, errNoRedis

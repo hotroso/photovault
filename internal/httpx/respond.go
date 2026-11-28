@@ -6,24 +6,24 @@ import (
 	"net/http"
 )
 
-// JSON ghi một giá trị bất kỳ thành JSON với status code cho trước.
+// JSON encodes v as JSON with the given HTTP status code.
 func JSON(w http.ResponseWriter, logger *slog.Logger, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(v); err != nil {
-		logger.Error("ghi JSON thất bại", "err", err)
+		logger.Error("failed to encode JSON response", "err", err)
 	}
 }
 
-// OCSMeta là khối "meta" chuẩn trong mọi response OCS của Nextcloud.
+// OCSMeta is the standard "meta" envelope in Nextcloud OCS responses.
 type OCSMeta struct {
 	Status     string `json:"status"`
 	StatusCode int    `json:"statuscode"`
 	Message    string `json:"message"`
 }
 
-// OCSResponse bọc dữ liệu theo đúng hình dạng { "ocs": { "meta": ..., "data": ... } }
-// mà client Nextcloud mong đợi từ các endpoint /ocs/....
+// OCSResponse wraps data in the { "ocs": { "meta": ..., "data": ... } } shape
+// expected by Nextcloud clients calling /ocs/... endpoints.
 type OCSResponse struct {
 	OCS ocsBody `json:"ocs"`
 }
@@ -33,7 +33,7 @@ type ocsBody struct {
 	Data any     `json:"data"`
 }
 
-// OCS ghi một response OCS thành công (status "ok", statuscode 200) với data cho trước.
+// OCS writes a successful OCS JSON response (status "ok", statuscode 200) wrapping data.
 func OCS(w http.ResponseWriter, logger *slog.Logger, data any) {
 	JSON(w, logger, http.StatusOK, OCSResponse{
 		OCS: ocsBody{

@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// Run khởi động HTTP(S) server và chặn cho tới khi nhận tín hiệu dừng (Ctrl+C /
-// SIGTERM), sau đó shutdown mềm.
+// Run starts the HTTP(S) server and blocks until SIGINT or SIGTERM is received,
+// then performs a graceful shutdown.
 func Run(d Deps) error {
 	cfg, logger := d.Cfg, d.Logger
 	handler := NewRouter(d)
@@ -20,16 +20,16 @@ func Run(d Deps) error {
 		Addr:              cfg.ListenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 15 * time.Second,
-		// Không đặt WriteTimeout chặt: upload ảnh/video lớn có thể lâu.
+		// Omit a strict WriteTimeout so large video uploads/streams can complete.
 	}
 
 	errCh := make(chan error, 1)
 	go func() {
 		if cfg.UsesTLS() {
-			logger.Info("server lắng nghe (HTTPS)", "addr", cfg.ListenAddr, "public_url", cfg.PublicURL)
+			logger.Info("server listening (HTTPS)", "addr", cfg.ListenAddr, "public_url", cfg.PublicURL)
 			errCh <- srv.ListenAndServeTLS(cfg.TLSCert, cfg.TLSKey)
 		} else {
-			logger.Info("server lắng nghe (HTTP)", "addr", cfg.ListenAddr, "public_url", cfg.PublicURL)
+			logger.Info("server listening (HTTP)", "addr", cfg.ListenAddr, "public_url", cfg.PublicURL)
 			errCh <- srv.ListenAndServe()
 		}
 	}()
@@ -44,7 +44,7 @@ func Run(d Deps) error {
 		}
 		return nil
 	case sig := <-stop:
-		logger.Info("nhận tín hiệu dừng, đang shutdown", "signal", sig.String())
+		logger.Info("received shutdown signal, shutting down", "signal", sig.String())
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		return srv.Shutdown(ctx)

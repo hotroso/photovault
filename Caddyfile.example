@@ -1,26 +1,26 @@
-# Mẫu Caddyfile đặt TRƯỚC server Go để lo TLS trên Ubuntu LAN.
-# Dùng khi bạn muốn HTTPS mà server Go chỉ nói HTTP ở localhost.
+# Sample Caddyfile to sit IN FRONT of the PhotoVault Go server for LAN TLS.
+# Use this when you want HTTPS while PhotoVault listens on localhost HTTP.
 #
-# Chạy:  caddy run --config Caddyfile
+# Run:  caddy run --config Caddyfile
 #
-# Với IP LAN, Caddy dùng internal CA (cert tự ký của chính Caddy). Sau khi chạy
-# lần đầu, export root CA của Caddy và cài + tin cậy nó trên iPhone:
-#   - Root CA nằm ở: ~/.local/share/caddy/pki/authorities/local/root.crt
-#   - AirDrop/email file đó về iPhone, cài profile, rồi bật trust đầy đủ ở
+# For LAN IP addresses, Caddy uses its internal CA (self-signed root CA).
+# After the first run, export Caddy's root CA and install + trust it on iOS:
+#   - Root CA path: ~/.local/share/caddy/pki/authorities/local/root.crt
+#   - Transfer to iPhone, install the profile, then enable full trust under:
 #     Settings > General > About > Certificate Trust Settings.
 
 {
-	# Dùng CA nội bộ của Caddy cho địa chỉ IP (không xin được Let's Encrypt cho IP LAN).
+	# Use Caddy's internal CA for IP addresses (Let's Encrypt does not issue certs for private LAN IPs).
 	local_certs
 }
 
-# Đổi IP cho khớp máy Ubuntu của bạn. Cổng 8081 là cổng công khai iPhone trỏ vào.
+# Replace with your host's LAN IP. Port 8081 is the public port clients connect to.
 https://192.168.1.55:8081 {
-	# Server Go chạy HTTP ở localhost:8080 (đặt APP_LISTEN_ADDR=127.0.0.1:8080,
-	# APP_PUBLIC_URL=https://192.168.1.55:8081, để trống APP_TLS_*).
+	# PhotoVault listens on localhost:8080 HTTP (set APP_LISTEN_ADDR=127.0.0.1:8080,
+	# APP_PUBLIC_URL=https://192.168.1.55:8081, and leave APP_TLS_* empty).
 	reverse_proxy 127.0.0.1:8080
 
-	# Cho upload file lớn (video) — nới giới hạn body.
+	# Allow large video uploads.
 	request_body {
 		max_size 5GB
 	}

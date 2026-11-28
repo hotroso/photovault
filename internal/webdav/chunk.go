@@ -11,16 +11,16 @@ import (
 	"time"
 )
 
-// ServeUploads điều phối chunked upload v2 trên /remote.php/dav/uploads/<user>/...
+// ServeUploads handles chunked upload v2 under /remote.php/dav/uploads/<user>/...
 //
-// Luồng (theo tài liệu Nextcloud):
+// Flow (per Nextcloud docs):
 //
-//	MKCOL  /uploads/<user>/<uuid>            (+ Destination)  → tạo thư mục chunk
-//	PUT    /uploads/<user>/<uuid>/00001      (+ Destination)  → ghi từng chunk
-//	MOVE   /uploads/<user>/<uuid>/.file      (+ Destination)  → ghép → file đích
-//	DELETE /uploads/<user>/<uuid>                              → huỷ
+//	MKCOL  /uploads/<user>/<uuid>            (+ Destination)  -> create chunk directory
+//	PUT    /uploads/<user>/<uuid>/00001      (+ Destination)  -> write individual chunk
+//	MOVE   /uploads/<user>/<uuid>/.file      (+ Destination)  -> assemble -> final file
+//	DELETE /uploads/<user>/<uuid>                             -> abort
 func (h *Handler) ServeUploads(w http.ResponseWriter, r *http.Request) {
-	rel := h.relFromUploads(r.URL.Path) // ví dụ "<user>/<uuid>" hoặc "<user>/<uuid>/00001"
+	rel := h.relFromUploads(r.URL.Path) // e.g. "<user>/<uuid>" or "<user>/<uuid>/00001"
 	switch r.Method {
 	case "MKCOL":
 		h.uploadMkcol(w, rel)
@@ -31,7 +31,7 @@ func (h *Handler) ServeUploads(w http.ResponseWriter, r *http.Request) {
 	case "DELETE":
 		h.uploadAbort(w, rel)
 	case "PROPFIND":
-		// Một số client PROPFIND thư mục upload; trả 207 rỗng là đủ.
+		// Some clients PROPFIND the upload directory; an empty 207 response is sufficient.
 		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 		w.WriteHeader(http.StatusMultiStatus)
 		_, _ = w.Write([]byte(`<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"></d:multistatus>`))
@@ -40,20 +40,20 @@ func (h *Handler) ServeUploads(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// uploadsRoot: nơi chứa thư mục chunk tạm, nằm trong DataDir dưới .uploads/
+// relFromUploads extracts the relative upload path under /remote.php/dav/uploads/.
 func (h *Handler) relFromUploads(urlPath string) string {
 	p := strings.TrimPrefix(urlPath, "/remote.php/dav/uploads/")
 	return strings.Trim(p, "/")
 }
 
-// chunkDirRel ánh xạ "<user>/<uuid>[/chunk]" → đường lưu tạm ".uploads/<user>/<uuid>[/chunk]"
+// chunkDirRel maps "<user>/<uuid>[/chunk]" to the temp path ".uploads/<user>/<uuid>[/chunk]".
 func chunkDirRel(rel string) string {
 	return filepath.ToSlash(filepath.Join(".uploads", rel))
 }
 
 func (h *Handler) uploadMkcol(w http.ResponseWriter, rel string) {
 	if err := h.store.Mkdir(chunkDirRel(rel)); err != nil {
-		h.logger.Error("upload MKCOL lỗi", "rel", rel, "err", err)
+		h.logger.Error("upload MKCOL failed", "rel", rel, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -68,7 +68,7 @@ func (h *Handler) uploadPutChunk(w http.ResponseWriter, r *http.Request, rel str
 	}
 	res, err := h.store.WriteAtomic(chunkDirRel(rel), r.Body, expected, time.Time{})
 	if err != nil {
-		h.logger.Error("upload PUT chunk lỗi", "rel", rel, "err", err)
+		h.logger.Error("upload PUT chunk failed", "rel", rel, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -76,30 +76,30 @@ func (h *Handler) uploadPutChunk(w http.ResponseWriter, r *http.Request, rel str
 	w.WriteHeader(http.StatusCreated)
 }
 
-// uploadAssemble xử lý MOVE .../.file → ghép mọi chunk theo thứ tự tên → file đích.
+// uploadAssemble handles MOVE .../.file by concatenating chunks in sorted name order into the final file.
 func (h *Handler) uploadAssemble(w http.ResponseWriter, r *http.Request, rel string) {
 	dest := destRelFromHeader(r.Header.Get("Destination"))
 	if dest == "" {
-		http.Error(w, "thiếu Destination", http.StatusBadRequest)
+		http.Error(w, "missing Destination header", http.StatusBadRequest)
 		return
 	}
-	// Ngày gốc: X-OC-Mtime nếu có, nếu không suy từ tên file đích (video lớn
-	// cũng theo mẫu "YY-MM-DD HH-MM-SS ..."). Xem originalDate trong helpers.go.
+	// Original date: use X-OC-Mtime if present, otherwise parse from the destination filename
+	// (large videos also follow "YY-MM-DD HH-MM-SS ..."). See originalDate in helpers.go.
 	mtime := originalDate(parseOCMtime(r.Header.Get("X-OC-Mtime")), filepath.Base(dest))
 
-	// rel = "<user>/<uuid>/.file" → thư mục chunk là "<user>/<uuid>"
+	// rel = "<user>/<uuid>/.file" -> chunk directory is "<user>/<uuid>"
 	uuidRel := strings.TrimSuffix(rel, "/.file")
 	uuidRel = strings.TrimSuffix(uuidRel, "/")
 
 	chunkDirAbs := filepath.Join(h.store.Root(), filepath.FromSlash(chunkDirRel(uuidRel)))
 	entries, err := os.ReadDir(chunkDirAbs)
 	if err != nil {
-		h.logger.Error("đọc thư mục chunk lỗi", "dir", chunkDirAbs, "err", err)
+		h.logger.Error("failed to read chunk directory", "dir", chunkDirAbs, "err", err)
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return
 	}
 
-	// Lọc file chunk (bỏ .part), sắp theo tên (00001, 00002, ...).
+	// Collect chunk files (ignoring .part) and sort by name (00001, 00002, ...).
 	var names []string
 	for _, e := range entries {
 		if e.IsDir() || strings.HasSuffix(e.Name(), ".part") || e.Name() == ".file" {
@@ -109,11 +109,11 @@ func (h *Handler) uploadAssemble(w http.ResponseWriter, r *http.Request, rel str
 	}
 	sort.Strings(names)
 	if len(names) == 0 {
-		http.Error(w, "không có chunk", http.StatusBadRequest)
+		http.Error(w, "no chunks found", http.StatusBadRequest)
 		return
 	}
 
-	// Tạo reader nối tiếp các chunk.
+	// Build a sequential reader across all chunks.
 	readers := make([]io.Reader, 0, len(names))
 	files := make([]*os.File, 0, len(names))
 	for _, n := range names {
@@ -128,7 +128,7 @@ func (h *Handler) uploadAssemble(w http.ResponseWriter, r *http.Request, rel str
 	}
 	multi := io.MultiReader(readers...)
 
-	// Kiểm tra tổng kích thước nếu client gửi OC-Total-Length.
+	// Verify total length if the client provided OC-Total-Length.
 	expected := int64(-1)
 	if tl := r.Header.Get("OC-Total-Length"); tl != "" {
 		if v, perr := parseInt64(tl); perr == nil {
@@ -136,32 +136,32 @@ func (h *Handler) uploadAssemble(w http.ResponseWriter, r *http.Request, rel str
 		}
 	}
 
-	// Stage trước (hash một lần) rồi quyết định photos/ hay recyclebin/ theo dedup.
+	// Stage first (single-pass hash), then route to photos/ or recyclebin/ via deduplication.
 	staged, err := h.store.StageTemp(multi, expected)
 	closeAll(files)
 	if err != nil {
-		h.logger.Error("ghép & stage chunk lỗi", "dest", dest, "err", err)
+		h.logger.Error("assemble and stage chunks failed", "dest", dest, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	// Dọn thư mục chunk tạm.
+	// Clean up temporary chunk directory.
 	_ = h.store.Remove(chunkDirRel(uuidRel))
 
 	res, _, fileID, err := h.storeWithDedup(r.Context(), staged, filepath.Base(dest), mtime, dest)
 	if err != nil {
-		h.logger.Error("lưu file ghép lỗi", "dest", dest, "err", err)
+		h.logger.Error("save assembled file failed", "dest", dest, "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
 	setUploadHeaders(w, fileID, res.SHA256)
 	w.WriteHeader(http.StatusCreated) // 201
-	h.logger.Info("đã ghép & lưu video/ảnh lớn", "dest", res.RelPath, "size", res.Size, "chunks", len(names), "sha256", res.SHA256[:12])
+	h.logger.Info("assembled and saved chunked upload", "dest", res.RelPath, "size", res.Size, "chunks", len(names), "sha256", res.SHA256[:12])
 }
 
 func (h *Handler) uploadAbort(w http.ResponseWriter, rel string) {
-	// rel có thể là "<user>/<uuid>" hoặc có chunk phía sau; xoá cả thư mục uuid.
+	// rel may be "<user>/<uuid>" or include a trailing chunk name; remove the entire uuid directory.
 	parts := strings.Split(rel, "/")
 	if len(parts) >= 2 {
 		rel = parts[0] + "/" + parts[1]

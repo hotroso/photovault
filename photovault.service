@@ -1,7 +1,7 @@
 [Unit]
 Description=PhotoVault - Nextcloud-compatible photo backup server
 Documentation=https://github.com/hotroso/photovault
-# Phụ thuộc Postgres + Redis chạy trong Docker (Immich). Đợi mạng và docker sẵn sàng.
+# Wait for network and Docker (when sharing Postgres + Redis containers with Immich).
 After=network-online.target docker.service
 Wants=network-online.target
 Requires=docker.service
@@ -12,31 +12,31 @@ User=sokoda
 Group=sokoda
 
 WorkingDirectory=/home/sokoda/projects/photovault
-# Server tự đọc .env ở WorkingDirectory; EnvironmentFile nạp thêm để chắc chắn.
+# The server loads .env from WorkingDirectory; EnvironmentFile ensures systemd exports them too.
 EnvironmentFile=/home/sokoda/projects/photovault/.env
 ExecStart=/home/sokoda/projects/photovault/bin/pv-server
 
-# Giới hạn RAM: photovault chạy chung máy với Immich. GOMEMLIMIT làm Go GC
-# dọn sớm khi gần 1.5GB; MemoryMax=2G là giới hạn cứng — vượt thì chỉ
-# photovault bị kill và tự restart, không kéo Immich chết theo.
+# Memory bounds when co-hosted with Immich: GOMEMLIMIT triggers Go GC early
+# near 1.5 GiB; MemoryMax=2G enforces a hard cap so PhotoVault restarts cleanly
+# without starving sibling services.
 Environment=GOMEMLIMIT=1536MiB
 MemoryMax=2G
 
-# Tự khởi động lại khi crash; đợi 5s giữa các lần thử.
+# Automatically restart on crash after a 5-second backoff.
 Restart=on-failure
 RestartSec=5
 
-# Dọn dẹp êm khi stop/restart.
+# Graceful shutdown on stop/restart.
 KillSignal=SIGINT
 TimeoutStopSec=20
 
-# Hardening nhẹ (không ảnh hưởng đọc/ghi data dir dưới /media/DATA).
+# Light systemd hardening (still allows reading/writing the data directory).
 NoNewPrivileges=true
 ProtectSystem=full
 ProtectControlGroups=true
 ProtectKernelTunables=true
 
-# Log ra journald.
+# Send logs to journald.
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=photovault

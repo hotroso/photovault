@@ -8,20 +8,19 @@ import (
 	"github.com/hotroso/photovault/internal/store"
 )
 
-// Verifier kiểm tra app password. Tách interface để dễ test và để phần WebDAV
-// không phụ thuộc trực tiếp vào Redis.
+// Verifier validates Nextcloud app passwords stored in Redis.
 type Verifier struct {
 	redis *store.Redis
 	user  string
 }
 
-// NewVerifier tạo verifier dựa trên Redis store và username hợp lệ duy nhất.
+// NewVerifier creates a Verifier backed by Redis for the configured single user.
 func NewVerifier(r *store.Redis, user string) *Verifier {
 	return &Verifier{redis: r, user: user}
 }
 
-// RequireBasicAuth bọc handler WebDAV: chỉ cho qua khi Basic Auth mang app
-// password hợp lệ (đã cấp qua Login Flow v2 hoặc getapppassword).
+// RequireBasicAuth wraps a WebDAV handler and allows only requests bearing a
+// valid Basic Auth app password (issued via Login Flow v2 or getapppassword).
 func (v *Verifier) RequireBasicAuth(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
@@ -30,7 +29,7 @@ func (v *Verifier) RequireBasicAuth(logger *slog.Logger, next http.Handler) http
 			return
 		}
 		if !v.valid(r.Context(), user, pass) {
-			logger.Warn("từ chối WebDAV: sai thông tin xác thực", "user", user, "path", r.URL.Path)
+			logger.Warn("rejected WebDAV request: invalid credentials", "user", user, "path", r.URL.Path)
 			unauthorized(w)
 			return
 		}
@@ -38,7 +37,7 @@ func (v *Verifier) RequireBasicAuth(logger *slog.Logger, next http.Handler) http
 	})
 }
 
-// valid trả true nếu (user, pass) khớp một app password hợp lệ.
+// valid reports whether (user, pass) matches an active app password.
 func (v *Verifier) valid(ctx context.Context, user, pass string) bool {
 	if user != v.user {
 		return false

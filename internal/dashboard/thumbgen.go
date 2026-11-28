@@ -16,25 +16,26 @@ import (
 	"github.com/hotroso/photovault/internal/store"
 )
 
-// Sinh thumbnail:
-//   - Ảnh: vipsthumbnail (libvips) nếu có. Với JPEG nó decode ở độ phân giải đã
-//     thu nhỏ (shrink-on-load) nên nhanh và ít RAM hơn nhiều so với decode cả ảnh
-//     bằng Go, tự xoay theo EXIF, đọc được cả HEIC. Không có vips → decoder Go.
-//   - Video: ffmpeg cắt một khung hình làm ảnh bìa.
+// Thumbnail generation:
+//   - Images: vipsthumbnail (libvips) when available. For JPEG it decodes at a
+//     reduced resolution (shrink-on-load), which is much faster and uses far less
+//     RAM than decoding the full image in Go; it also auto-rotates via EXIF and
+//     supports HEIC. Falls back to Go's decoder when vips is unavailable.
+//   - Videos: ffmpeg extracts a single frame as a poster image.
 //
-// Kết quả ghi thẳng vào cache .thumbs/ (file tạm rồi rename), nên request xem
-// và bộ sinh nền dùng chung một chỗ.
+// Output is written directly to the .thumbs/ cache (temp file then rename), so
+// interactive requests and the background warmer share the same cache.
 
 const (
-	thumbTimeout     = 60 * time.Second  // request xem: quá lâu thì bỏ
-	warmItemTimeout  = 120 * time.Second // bộ sinh nền: mỗi file
-	warmRescanPeriod = 2 * time.Minute   // quét lại để bắt ảnh mới upload
+	thumbTimeout     = 60 * time.Second  // interactive request: abort if too slow
+	warmItemTimeout  = 120 * time.Second // background warmer: per-file timeout
+	warmRescanPeriod = 2 * time.Minute   // rescan interval to pick up newly uploaded photos
 	warmPageSize     = 500
 )
 
-var errNoThumbnailer = errors.New("không có công cụ tạo thumbnail cho định dạng này")
+var errNoThumbnailer = errors.New("no thumbnail tool available for this format")
 
-// thumbTools là các chương trình ngoài tìm thấy lúc khởi động (rỗng = không có).
+// thumbTools holds external binaries discovered at startup (empty = unavailable).
 type thumbTools struct {
 	vips   string
 	ffmpeg string
@@ -52,12 +53,12 @@ func detectThumbTools() thumbTools {
 	return thumbTools{vips: look("vipsthumbnail"), ffmpeg: look("ffmpeg"), nice: look("nice")}
 }
 
-// canThumb cho biết có tạo được thumbnail cho định dạng này không.
+// canThumb reports whether a thumbnail can be generated for this MIME type.
 func (d *Dashboard) canThumb(mime string) bool {
 	m := strings.ToLower(mime)
 	switch {
 	case m == "image/jpeg" || m == "image/png":
-		return true // decoder Go luôn có
+		return true // Go decoder is always available
 	case m == "image/heic" || m == "image/heif" || m == "image/webp":
 		return d.tools.vips != ""
 	case strings.HasPrefix(m, "video/"):
@@ -66,7 +67,7 @@ func (d *Dashboard) canThumb(mime string) bool {
 	return false
 }
 
-// mimeByExt đoán MIME từ phần mở rộng (khớp contentTypeByExt bên webdav).
+// mimeByExt guesses a MIME type from the file extension (matches contentTypeByExt in webdav).
 func mimeByExt(name string) string {
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".jpg", ".jpeg":
@@ -88,9 +89,9 @@ func mimeByExt(name string) string {
 	}
 }
 
-// ensureThumb sinh thumbnail cho rel vào cache (nếu chưa có) và ghi kích thước
-// hiển thị vào DB khi DB chưa biết. background=true chạy chương trình ngoài với
-// nice 19 để nhường CPU cho upload và cho người đang xem.
+// ensureThumb generates a thumbnail for rel into the cache (if missing) and saves
+// display dimensions to the DB when unknown. background=true runs external tools
+// with nice 19 to yield CPU to uploads and active viewers.
 func (d *Dashboard) ensureThumb(ctx context.Context, rel, srcAbs, mime string, fi os.FileInfo, background bool) error {
 	cacheRel := thumbCacheRel(rel, fi)
 	cacheAbs := filepath.Join(d.store.Root(), filepath.FromSlash(cacheRel))
@@ -101,19 +102,19 @@ func (d *Dashboard) ensureThumb(ctx context.Context, rel, srcAbs, mime string, f
 		return err
 	}
 
-	// Tên tạm duy nhất: request xem và bộ sinh nền có thể cùng làm một file.
+	// Unique temp name: interactive requests and background warmer may process the same file simultaneously.
 	var rb [6]byte
 	_, _ = rand.Read(rb[:])
 	tmpAbs := strings.TrimSuffix(cacheAbs, ".jpg") + "." + hex.EncodeToString(rb[:]) + ".tmp.jpg"
-	defer os.Remove(tmpAbs) // không còn gì để xoá nếu đã rename thành công
+	defer os.Remove(tmpAbs) // no-op if rename succeeded
 
 	err := d.generate(ctx, rel, srcAbs, mime, tmpAbs, background)
 	if err == nil {
 		err = validJPEG(tmpAbs)
 	}
 	if err != nil {
-		// Đánh dấu "không tạo được" để bộ sinh nền không thử mãi — trừ khi lỗi
-		// chỉ do bị huỷ (người dùng cuộn qua, server tắt).
+		// Mark as "unthumbnailable" so the background warmer won't retry forever —
+		// unless the error was merely cancellation (user scrolled past, server shutdown).
 		if ctx.Err() == nil && !errors.Is(err, errThumbTooLarge) {
 			_ = d.pg.SetDimensionsIfUnknown(context.Background(), rel, -1, -1)
 		}
@@ -128,12 +129,12 @@ func (d *Dashboard) ensureThumb(ctx context.Context, rel, srcAbs, mime string, f
 		return err
 	}
 	if err := d.pg.SetDimensionsIfUnknown(ctx, rel, w, h); err != nil {
-		d.logger.Warn("lưu kích thước từ thumbnail lỗi", "rel", rel, "err", err)
+		d.logger.Warn("failed to save dimensions from thumbnail", "rel", rel, "err", err)
 	}
 	return nil
 }
 
-// generate ghi thumbnail JPEG của srcAbs ra dstAbs bằng công cụ phù hợp.
+// generate writes a JPEG thumbnail of srcAbs to dstAbs using the appropriate tool.
 func (d *Dashboard) generate(ctx context.Context, rel, srcAbs, mime, dstAbs string, background bool) error {
 	m := strings.ToLower(mime)
 	switch {
@@ -144,8 +145,8 @@ func (d *Dashboard) generate(ctx context.Context, rel, srcAbs, mime, dstAbs stri
 		return d.videoPoster(ctx, srcAbs, dstAbs, background)
 
 	case strings.HasPrefix(m, "image/") && d.tools.vips != "" && !strings.ContainsAny(srcAbs, "[]"):
-		// vips hiểu "[...]" trong tên file là tuỳ chọn → tên có ngoặc vuông dùng Go.
-		size := fmt.Sprintf("%dx%d>", thumbMaxWidth, thumbHeight) // ">" = chỉ thu nhỏ
+		// vips interprets "[...]" in filenames as options → fall back to Go for names with brackets.
+		size := fmt.Sprintf("%dx%d>", thumbMaxWidth, thumbHeight) // ">" = shrink only
 		return d.run(ctx, background, d.tools.vips, srcAbs, "-s", size, "-o", dstAbs+"[Q=80,strip]")
 
 	case isThumbnailable(m):
@@ -158,8 +159,9 @@ func (d *Dashboard) generate(ctx context.Context, rel, srcAbs, mime, dstAbs stri
 	return errNoThumbnailer
 }
 
-// videoPoster cắt khung hình ở giây thứ 1 (bỏ màn hình đen đầu clip); video
-// ngắn hơn 1 giây thì lấy khung đầu. ffmpeg tự xoay theo metadata của iPhone.
+// videoPoster extracts a frame at the 1-second mark (skipping initial black frames);
+// for videos shorter than 1 second, falls back to the first frame. ffmpeg auto-rotates
+// according to iPhone metadata.
 func (d *Dashboard) videoPoster(ctx context.Context, srcAbs, dstAbs string, background bool) error {
 	scale := fmt.Sprintf("scale=w=%d:h=%d:force_original_aspect_ratio=decrease", thumbMaxWidth, thumbHeight)
 	var lastErr error
@@ -171,7 +173,7 @@ func (d *Dashboard) videoPoster(ctx context.Context, srcAbs, dstAbs string, back
 			if st, serr := os.Stat(dstAbs); serr == nil && st.Size() > 0 {
 				return nil
 			}
-			err = errors.New("ffmpeg không xuất được khung hình")
+			err = errors.New("ffmpeg produced no frame")
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -181,7 +183,7 @@ func (d *Dashboard) videoPoster(ctx context.Context, srcAbs, dstAbs string, back
 	return lastErr
 }
 
-// run chạy chương trình ngoài; bị huỷ theo ctx. background → nice 19.
+// run executes an external binary, cancellable via ctx. background → nice 19.
 func (d *Dashboard) run(ctx context.Context, background bool, bin string, args ...string) error {
 	if background && d.tools.nice != "" {
 		args = append([]string{"-n", "19", bin}, args...)
@@ -211,26 +213,26 @@ func jpegSize(path string) (int, int, error) {
 	defer f.Close()
 	cfg, _, err := image.DecodeConfig(f)
 	if err != nil {
-		return 0, 0, fmt.Errorf("thumbnail không hợp lệ: %w", err)
+		return 0, 0, fmt.Errorf("invalid thumbnail: %w", err)
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return 0, 0, errors.New("thumbnail rỗng")
+		return 0, 0, errors.New("empty thumbnail")
 	}
 	return cfg.Width, cfg.Height, nil
 }
 
-// ---- Bộ sinh thumbnail nền ----
+// ---- Background thumbnail warmer ----
 
-// StartWarmer chạy nền: sinh sẵn thumbnail cho mọi ảnh/video chưa có, mới nhất
-// trước, rồi quét lại định kỳ để bắt ảnh mới upload. Nhờ vậy mở dashboard hầu
-// như chỉ đọc cache. Chạy tuần tự từng file với nice 19, và tạm nhường khi có
-// người đang xem cần thumbnail.
+// StartWarmer runs in the background: pre-generates thumbnails for all photos/videos
+// that don't have one yet, newest first, then rescans periodically to catch new uploads.
+// This ensures opening the dashboard mostly hits cache. Runs sequentially one file at
+// a time with nice 19, pausing whenever an interactive viewer needs a thumbnail.
 func (d *Dashboard) StartWarmer(ctx context.Context) {
 	go func() {
 		for {
 			start := time.Now()
 			if n := d.warmPass(ctx); n > 0 {
-				d.logger.Info("đã sinh sẵn thumbnail", "so_file", n, "thoi_gian", time.Since(start).Round(time.Second).String())
+				d.logger.Info("pre-generated thumbnails", "files", n, "duration", time.Since(start).Round(time.Second).String())
 			}
 			select {
 			case <-ctx.Done():
@@ -248,7 +250,7 @@ func (d *Dashboard) warmPass(ctx context.Context) int {
 		photos, err := d.pg.ListPage(ctx, after, nil, nil, warmPageSize)
 		if err != nil {
 			if ctx.Err() == nil {
-				d.logger.Warn("bộ sinh thumbnail: truy vấn lỗi", "err", err)
+				d.logger.Warn("thumbnail warmer: query failed", "err", err)
 			}
 			return made
 		}
@@ -260,7 +262,7 @@ func (d *Dashboard) warmPass(ctx context.Context) int {
 				return made
 			}
 			if p.Width < 0 || !d.canThumb(p.MIME) {
-				continue // đã biết là không tạo được / định dạng không hỗ trợ
+				continue // already known to fail / unsupported format
 			}
 			fi, abs, err := d.store.Stat(p.RelPath)
 			if err != nil || fi.IsDir() {
@@ -276,7 +278,7 @@ func (d *Dashboard) warmPass(ctx context.Context) int {
 			if err == nil {
 				made++
 			} else if ctx.Err() == nil {
-				d.logger.Debug("bộ sinh thumbnail: bỏ qua file", "rel", p.RelPath, "err", err)
+				d.logger.Debug("thumbnail warmer: skipped file", "rel", p.RelPath, "err", err)
 			}
 		}
 		last := photos[len(photos)-1]
@@ -289,8 +291,8 @@ func (d *Dashboard) hasThumb(rel string, fi os.FileInfo) bool {
 	return err == nil && st.Size() > 0
 }
 
-// waitInteractiveIdle chờ khi đang có request /thumb của người xem chạy, để bộ
-// sinh nền không tranh CPU/đĩa với thứ người dùng đang nhìn.
+// waitInteractiveIdle waits while interactive /thumb requests are running so the
+// background warmer does not compete for CPU/disk with what the user is viewing.
 func (d *Dashboard) waitInteractiveIdle(ctx context.Context) {
 	for len(d.thumbSem) > 0 {
 		select {

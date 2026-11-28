@@ -1,8 +1,5 @@
-// Package config nạp cấu hình từ file .env (và biến môi trường) cho server.
-//
-// M0–M1 cố tình chỉ dùng thư viện chuẩn: .env được parse thủ công để tránh phụ
-// thuộc ngoài, giúp build chạy ngay. Các kết nối PostgreSQL/Redis chỉ được đọc
-// vào struct ở đây; việc thực sự mở kết nối sẽ thêm ở M2/M3.
+// Package config loads runtime configuration from a .env file and OS
+// environment variables using only the Go standard library.
 package config
 
 import (
@@ -13,32 +10,32 @@ import (
 	"strings"
 )
 
-// Config chứa toàn bộ tham số runtime của server.
+// Config holds all runtime settings for PhotoVault.
 type Config struct {
-	ListenAddr  string // địa chỉ lắng nghe, ví dụ 0.0.0.0:8081
-	PublicURL   string // URL công khai iPhone thấy, ví dụ https://192.168.1.55:8081
-	User        string // username LAN 1-user
-	DisplayName string // tên hiển thị
-	DataDir     string // thư mục lưu ảnh raw
+	ListenAddr  string // server bind address, e.g. 0.0.0.0:8081
+	PublicURL   string // public URL seen by clients, e.g. https://192.168.1.55:8081
+	User        string // single-user LAN username
+	DisplayName string // display name returned via OCS
+	DataDir     string // root directory for raw photo/video storage
 
-	TLSCert string // đường dẫn cert (rỗng = không tự chạy TLS)
-	TLSKey  string // đường dẫn key
+	TLSCert string // TLS certificate path (empty = plain HTTP / reverse proxy)
+	TLSKey  string // TLS private key path
 
-	PGDSN string // DSN PostgreSQL (DB riêng, không đụng Immich)
+	PGDSN string // PostgreSQL DSN (dedicated database, isolated from Immich)
 
 	RedisAddr     string
 	RedisPassword string
 	RedisDB       int
 	RedisPrefix   string
 
-	NCVersion       string // ví dụ 28.0.0.0
-	NCVersionString string // ví dụ 28.0.0
+	NCVersion       string // emulated Nextcloud version, e.g. 28.0.0.0
+	NCVersionString string // emulated version string, e.g. 28.0.0
 
 	LogLevel string // debug|info|warn|error
 }
 
-// Load đọc file .env tại envPath (nếu tồn tại) rồi phủ bằng biến môi trường thật,
-// sau đó map vào Config kèm giá trị mặc định hợp lý.
+// Load reads key-value pairs from envPath (if it exists), overlays OS
+// environment variables, and populates Config with sensible defaults.
 func Load(envPath string) (*Config, error) {
 	if err := loadDotenv(envPath); err != nil {
 		return nil, err
@@ -46,7 +43,7 @@ func Load(envPath string) (*Config, error) {
 
 	redisDB, err := strconv.Atoi(getenv("APP_REDIS_DB", "15"))
 	if err != nil {
-		return nil, fmt.Errorf("APP_REDIS_DB không phải số nguyên: %w", err)
+		return nil, fmt.Errorf("APP_REDIS_DB is not an integer: %w", err)
 	}
 
 	cfg := &Config{
@@ -69,20 +66,20 @@ func Load(envPath string) (*Config, error) {
 	return cfg, nil
 }
 
-// UsesTLS cho biết server có tự chạy TLS hay không (khi được cấp cert+key).
+// UsesTLS reports whether the server is configured to terminate TLS directly.
 func (c *Config) UsesTLS() bool {
 	return c.TLSCert != "" && c.TLSKey != ""
 }
 
-// loadDotenv nạp các cặp KEY=VALUE từ file .env vào môi trường nếu KEY chưa được
-// set sẵn (biến môi trường thật luôn thắng). File không tồn tại là hợp lệ.
+// loadDotenv parses KEY=VALUE lines from path into the process environment
+// without overriding variables already set. Missing files are ignored.
 func loadDotenv(path string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return fmt.Errorf("mở %s: %w", path, err)
+		return fmt.Errorf("open %s: %w", path, err)
 	}
 	defer f.Close()
 
@@ -96,11 +93,11 @@ func loadDotenv(path string) error {
 		}
 		key, val, found := strings.Cut(line, "=")
 		if !found {
-			return fmt.Errorf("%s dòng %d: thiếu dấu '='", path, lineNo)
+			return fmt.Errorf("%s line %d: missing '='", path, lineNo)
 		}
 		key = strings.TrimSpace(key)
 		val = strings.TrimSpace(val)
-		// Bỏ cặp nháy bao quanh nếu có.
+		// Strip matching surrounding quotes if present.
 		if len(val) >= 2 {
 			if (val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'') {
 				val = val[1 : len(val)-1]

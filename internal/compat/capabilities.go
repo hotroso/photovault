@@ -9,10 +9,11 @@ import (
 	"github.com/hotroso/photovault/internal/httpx"
 )
 
-// Capabilities xử lý GET /ocs/v1.php|v2.php/cloud/capabilities.
+// Capabilities handles GET /ocs/v1.php|v2.php/cloud/capabilities.
 //
-// App dùng response này để biết server hỗ trợ gì. Tối thiểu cần khối `core`
-// (webdav-root) và `files` (bật bigfilechunking để app dùng chunked upload v2).
+// Clients query this endpoint to discover supported features. At minimum,
+// `core` (webdav-root) and `files` (bigfilechunking for chunked upload v2)
+// must be advertised.
 func Capabilities(cfg *config.Config, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		data := map[string]any{
@@ -32,7 +33,7 @@ func Capabilities(cfg *config.Config, logger *slog.Logger) http.HandlerFunc {
 				"files": map[string]any{
 					"bigfilechunking": true,
 					"chunked_upload": map[string]any{
-						// 100 MiB mỗi chunk; app tự chia nhỏ file lớn.
+						// 100 MiB per chunk; clients split larger files automatically.
 						"max_size":           104857600,
 						"max_parallel_count": 5,
 					},
@@ -46,7 +47,7 @@ func Capabilities(cfg *config.Config, logger *slog.Logger) http.HandlerFunc {
 	}
 }
 
-// userPayload là data của endpoint /cloud/user.
+// userPayload is the OCS payload returned by /cloud/user.
 type userPayload struct {
 	ID           string `json:"id"`
 	DisplayName  string `json:"display-name"`
@@ -54,8 +55,8 @@ type userPayload struct {
 	Enabled      bool   `json:"enabled"`
 }
 
-// userDetail là data của /cloud/users/{id} — app dùng cho màn hình tài khoản
-// (tên hiển thị, dung lượng).
+// userDetail is the OCS payload returned by /cloud/users/{id} for client
+// account screens (display name and disk quota).
 type userDetail struct {
 	ID          string    `json:"id"`
 	Enabled     bool      `json:"enabled"`
@@ -73,11 +74,11 @@ type userQuota struct {
 	Used     int64   `json:"used"`
 	Total    int64   `json:"total"`
 	Relative float64 `json:"relative"`
-	Quota    int64   `json:"quota"` // -3 = không giới hạn (theo Nextcloud)
+	Quota    int64   `json:"quota"` // -3 = unlimited (Nextcloud convention)
 }
 
-// UserDetail xử lý GET /ocs/v1.php|v2.php/cloud/users/{userid}. Dung lượng lấy
-// từ ổ đĩa chứa APP_DATA_DIR.
+// UserDetail handles GET /ocs/v1.php|v2.php/cloud/users/{userid}. Disk quota
+// metrics are read from the filesystem hosting APP_DATA_DIR.
 func UserDetail(cfg *config.Config, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.PathValue("userid") != cfg.User {
@@ -100,15 +101,15 @@ func UserDetail(cfg *config.Config, logger *slog.Logger) http.HandlerFunc {
 			DisplayName: cfg.DisplayName,
 			Quota:       q,
 			Groups:      []string{},
-			Language:    "vi",
-			Locale:      "vi_VN",
+			Language:    "en",
+			Locale:      "en_US",
 			Backend:     "Database",
 		})
 	}
 }
 
-// User xử lý GET /ocs/v1.php|v2.php/cloud/user — app hỏi để biết username phục vụ
-// việc dựng URL WebDAV (/remote.php/dav/files/<user>/...).
+// User handles GET /ocs/v1.php|v2.php/cloud/user — queried by clients to
+// resolve the username used in WebDAV URLs (/remote.php/dav/files/<user>/...).
 func User(cfg *config.Config, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		httpx.OCS(w, logger, userPayload{

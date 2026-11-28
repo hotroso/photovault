@@ -17,7 +17,7 @@ import (
 	"github.com/hotroso/photovault/internal/store"
 )
 
-// walk liệt kê mọi file thường trong root (bỏ .uploads/, .part, file ẩn .thumbs).
+// walk lists all regular files under root (skipping .uploads/, .thumbs/, .staging/, and .part files).
 func walk(root string) ([]string, error) {
 	var out []string
 	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
@@ -62,16 +62,16 @@ func hashFile(path string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// VerifyReport tổng hợp kết quả verify.
+// VerifyReport summarizes the results of a Verify run.
 type VerifyReport struct {
 	Checked     int
 	OK          int
-	Mismatched  []string // file có SHA-256 khác với DB (nghi hỏng/bit rot)
-	MissingInDB []string // có trên đĩa, không có trong DB
-	MissingOnFS []string // có trong DB, mất trên đĩa
+	Mismatched  []string // files whose SHA-256 differs from DB (suspected corruption/bit rot)
+	MissingInDB []string // present on disk, missing from DB
+	MissingOnFS []string // present in DB, missing on disk
 }
 
-// Verify quét root, so với Postgres.
+// Verify scans root and compares files on disk against Postgres.
 func Verify(ctx context.Context, root string, pg *store.Postgres) (*VerifyReport, error) {
 	files, err := walk(root)
 	if err != nil {
@@ -104,7 +104,7 @@ func Verify(ctx context.Context, root string, pg *store.Postgres) (*VerifyReport
 		rep.OK++
 	}
 
-	// File có trong DB nhưng mất trên đĩa.
+	// Files present in DB but missing on disk.
 	all, err := pg.ListAll(ctx, 1_000_000)
 	if err != nil {
 		return nil, err
@@ -117,14 +117,14 @@ func Verify(ctx context.Context, root string, pg *store.Postgres) (*VerifyReport
 	return rep, nil
 }
 
-// ReindexReport tổng hợp kết quả reindex.
+// ReindexReport summarizes the results of a Reindex run.
 type ReindexReport struct {
 	Indexed int
 	Removed int64
 }
 
-// Reindex quét root, upsert mọi file vào Postgres, xoá bản ghi không còn trên đĩa.
-// user dùng để tái dựng logical_path (M2) khi không có thông tin logic trên đĩa.
+// Reindex scans root, upserts every file into Postgres, and removes records no longer on disk.
+// user is used to reconstruct logical_path (M2) when no logical path metadata exists on disk.
 func Reindex(ctx context.Context, root, user string, pg *store.Postgres) (*ReindexReport, error) {
 	files, err := walk(root)
 	if err != nil {
@@ -154,10 +154,10 @@ func Reindex(ctx context.Context, root, user string, pg *store.Postgres) (*Reind
 		// is an active photo. Legacy flat layout files ("<user>/...") are indexed
 		// as non-trash. Note: dup_of cannot be reconstructed from disk so it remains NULL.
 		isTrash := topLevelDir(rel) == "recyclebin"
-		// M2 — logical_path không được lưu trên đĩa nên dựng BEST-EFFORT:
-		// "<user>/Photos/<tên gốc>". Thư mục logic gốc mà app từng dùng không
-		// khôi phục được chính xác; chỉ bản ghi không-rác mới cần hiển thị qua
-		// WebDAV nên chỉ gán logical_path cho ảnh thường.
+		// M2: logical_path is not stored on disk, so reconstruct it on a best-effort basis:
+		// "<user>/Photos/<basename>". The original logical folder used by the app cannot be
+		// recovered exactly; only non-trash records are exposed via WebDAV, so logical_path
+		// is assigned only to active photos.
 		logical := ""
 		if !isTrash {
 			logical = user + "/Photos/" + filepath.Base(rel)
@@ -186,8 +186,8 @@ func Reindex(ctx context.Context, root, user string, pg *store.Postgres) (*Reind
 	return rep, nil
 }
 
-// topLevelDir trả segment thư mục cấp cao nhất của một rel dạng slash, ví dụ
-// "recyclebin/202303/a.jpg" → "recyclebin". Rỗng nếu rel không có "/".
+// topLevelDir returns the first path segment of a slash-separated rel path, e.g.,
+// "recyclebin/202303/a.jpg" -> "recyclebin". Returns empty string if rel contains no "/".
 func topLevelDir(rel string) string {
 	rel = filepath.ToSlash(rel)
 	if i := strings.IndexByte(rel, '/'); i >= 0 {

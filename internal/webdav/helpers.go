@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// parseOCMtime đọc header X-OC-Mtime (unixtime, giây) → time.Time.
-// Trả zero nếu rỗng/không hợp lệ.
+// parseOCMtime parses the X-OC-Mtime header (Unix timestamp in seconds) into a time.Time.
+// Returns the zero time if empty or invalid.
 func parseOCMtime(v string) time.Time {
 	if v == "" {
 		return time.Time{}
@@ -21,12 +21,12 @@ func parseOCMtime(v string) time.Time {
 	return time.Unix(sec, 0)
 }
 
-// originalDate xác định NGÀY GỐC của ảnh để chọn thư mục yyyymm và taken_at,
-// theo thứ tự ưu tiên:
-//  1. X-OC-Mtime (nếu app gửi và hợp lệ) — chính xác nhất.
-//  2. Ngày suy từ TÊN FILE do app Nextcloud iOS đặt: "YY-MM-DD HH-MM-SS ...".
-//     Thực tế app này KHÔNG gửi X-OC-Mtime nên tên file là nguồn chính.
-//  3. Zero (caller sẽ fallback time.Now()).
+// originalDate determines a photo's original capture date for yyyymm bucketing and taken_at,
+// in priority order:
+//  1. X-OC-Mtime (if sent by the app and valid) — most accurate.
+//  2. Date parsed from the Nextcloud iOS filename convention: "YY-MM-DD HH-MM-SS ...".
+//     In practice the iOS app omits X-OC-Mtime, so the filename is the primary source.
+//  3. Zero time (caller falls back to time.Now()).
 func originalDate(ocMtime time.Time, name string) time.Time {
 	if !ocMtime.IsZero() {
 		return ocMtime
@@ -37,12 +37,11 @@ func originalDate(ocMtime time.Time, name string) time.Time {
 	return time.Time{}
 }
 
-// parseDateFromName rút ngày từ tên file dạng "YY-MM-DD HH-MM-SS ...".
-// Ví dụ "24-06-06 12-11-19 1668.jpg" → 2024-06-06 12:11:19 (giờ địa phương).
-// YY 00–69 coi là 20xx, 70–99 là 19xx (quy ước thế kỷ thông dụng). Trả ok=false
-// nếu không khớp hoặc ngày/giờ không hợp lệ.
+// parseDateFromName extracts a local timestamp from filenames formatted as "YY-MM-DD HH-MM-SS ...".
+// Example: "24-06-06 12-11-19 1668.jpg" -> 2024-06-06 12:11:19 (local time).
+// Years 00-69 map to 20xx and 70-99 to 19xx. Returns ok=false if unmatched or out of range.
 func parseDateFromName(name string) (time.Time, bool) {
-	// Chỉ cần tiền tố đủ dài "YY-MM-DD HH-MM-SS" (17 ký tự).
+	// Only the 17-character prefix "YY-MM-DD HH-MM-SS" is required.
 	const layout = "06-01-02 15-04-05"
 	base := path.Base(name)
 	if len(base) < len(layout) {
@@ -53,20 +52,20 @@ func parseDateFromName(name string) (time.Time, bool) {
 	if err != nil {
 		return time.Time{}, false
 	}
-	// Loại giá trị vô lý (vd năm quá xa tương lai do tên rác).
+	// Reject implausible years (e.g., far-future dates from arbitrary filenames).
 	if t.Year() < 1990 || t.Year() > time.Now().Year()+1 {
 		return time.Time{}, false
 	}
 	return t, true
 }
 
-// destRelFromHeader tách đường dẫn tương đối (sau /remote.php/dav/files/<user>)
-// từ header Destination (là URL tuyệt đối hoặc path). Giữ phần "<user>/...".
+// destRelFromHeader extracts the relative path (after /remote.php/dav/files/ or /uploads/)
+// from a Destination header (full URL or path), preserving the "<user>/..." prefix.
 func destRelFromHeader(dest string) string {
 	if dest == "" {
 		return ""
 	}
-	// Destination có thể là URL tuyệt đối.
+	// Destination may be an absolute URL.
 	if u, err := url.Parse(dest); err == nil && u.Path != "" {
 		dest = u.Path
 	}
@@ -75,7 +74,7 @@ func destRelFromHeader(dest string) string {
 	return strings.Trim(dest, "/")
 }
 
-// contentTypeByExt đoán MIME từ phần mở rộng, phủ các định dạng ảnh/video iPhone.
+// contentTypeByExt infers a MIME type from the filename extension, covering common iPhone media formats.
 func contentTypeByExt(name string) string {
 	ext := strings.ToLower(path.Ext(name))
 	switch ext {

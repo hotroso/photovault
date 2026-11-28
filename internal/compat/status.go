@@ -1,6 +1,5 @@
-// Package compat cài các endpoint giả lập Nextcloud mà app iOS yêu cầu trước khi
-// cho phép đồng bộ (handshake). Định dạng bám theo source Nextcloud thật trong
-// reference/nextcloud-server/.
+// Package compat implements the Nextcloud-compatible discovery, OCS, and
+// Login Flow v2 handshake endpoints required by official Nextcloud mobile apps.
 package compat
 
 import (
@@ -11,8 +10,7 @@ import (
 	"github.com/hotroso/photovault/internal/httpx"
 )
 
-// statusPayload khớp đúng 8 field mà status.php thật trả về
-// (xem reference/nextcloud-server/server-master/status.php).
+// statusPayload matches the 8 JSON fields returned by Nextcloud's status.php.
 type statusPayload struct {
 	Installed       bool   `json:"installed"`
 	Maintenance     bool   `json:"maintenance"`
@@ -24,10 +22,11 @@ type statusPayload struct {
 	ExtendedSupport bool   `json:"extendedSupport"`
 }
 
-// Status xử lý GET /status.php — bước đầu tiên app gọi để nhận diện "đây là Nextcloud".
+// Status handles GET /status.php — the first discovery endpoint called by
+// Nextcloud clients to verify server availability and version.
 func Status(cfg *config.Config, logger *slog.Logger) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Nextcloud thật đặt CORS mở trên status.php.
+		// Nextcloud serves status.php with permissive CORS headers.
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		httpx.JSON(w, logger, http.StatusOK, statusPayload{
 			Installed:       true,

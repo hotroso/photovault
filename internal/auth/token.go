@@ -1,4 +1,4 @@
-// Package auth cung cấp sinh token ngẫu nhiên và xác thực WebDAV.
+// Package auth provides cryptographic token generation and WebDAV authentication.
 package auth
 
 import (
@@ -6,12 +6,12 @@ import (
 	"encoding/base64"
 )
 
-// NewToken sinh một token ngẫu nhiên an toàn, URL-safe, độ dài ~ n byte entropy.
+// NewToken generates a cryptographically secure, URL-safe random token with n bytes of entropy.
 func NewToken(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
-		// rand.Read gần như không bao giờ lỗi; nếu lỗi là sự cố nghiêm trọng.
-		panic("không đọc được crypto/rand: " + err.Error())
+		// rand.Read should never fail on a healthy OS; panic if entropy is unavailable.
+		panic("failed to read crypto/rand: " + err.Error())
 	}
 	return base64.RawURLEncoding.EncodeToString(b)
 }

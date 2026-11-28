@@ -15,40 +15,40 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Photo là một bản ghi chỉ mục ảnh/video đã backup.
+// Photo represents an indexed backup photo or video record.
 type Photo struct {
 	ID           int64
-	RelPath      string // đường dẫn tương đối trong DataDir, ví dụ "me/Photos/IMG_0001.HEIC"
+	RelPath      string // path relative to DataDir, e.g. "me/Photos/IMG_0001.HEIC"
 	OriginalName string
 	Size         int64
 	SHA256       string
-	TakenAt      time.Time // từ X-OC-Mtime nếu có, nếu không là thời điểm upload
+	TakenAt      time.Time // from X-OC-Mtime if present, otherwise upload timestamp
 	MIME         string
 	UploadedAt   time.Time
-	IsTrash      bool   // true nếu nằm trong thùng rác (recyclebin/) do trùng file
-	DupOf        *int64 // ID bản gốc mà file này trùng (nil nếu là bản gốc)
-	LogicalPath  string // M2: đường dẫn app nhìn thấy, ví dụ "me/Photos/IMG_0001.jpg"
+	IsTrash      bool   // true if placed in trash (recyclebin/) due to deduplication
+	DupOf        *int64 // ID of the original photo this record duplicates (nil for originals)
+	LogicalPath  string // M2: path exposed to the app, e.g. "me/Photos/IMG_0001.jpg"
 
-	// Kích thước hiển thị (đã xoay theo EXIF) cho bố cục gallery. 0 = chưa đo,
-	// -1 = không đo được (video/HEIC/ảnh lỗi). CHỈ ListPage nạp hai trường này.
+	// Display dimensions (EXIF-rotated) for gallery layout. 0 = unmeasured,
+	// -1 = unmeasurable (video/HEIC/corrupt image). Only ListPage populates these fields.
 	Width  int
 	Height int
 }
 
-// Postgres bọc connection pool và các thao tác chỉ mục.
+// Postgres wraps the pgx connection pool and metadata index operations.
 type Postgres struct {
 	pool *pgxpool.Pool
 }
 
-// NewPostgres mở pool kết nối từ DSN và đảm bảo schema tồn tại.
-// DSN rỗng là hợp lệ cho M0–M1 (trả về store nil-an-toàn, mọi thao tác no-op).
+// NewPostgres opens a connection pool from dsn and ensures the schema exists.
+// An empty dsn is valid for M0-M1 (returns a nil-safe store where all operations are no-ops).
 func NewPostgres(ctx context.Context, dsn string) (*Postgres, error) {
 	if dsn == "" {
 		return &Postgres{}, nil
 	}
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		return nil, fmt.Errorf("mở pool postgres: %w", err)
+		return nil, fmt.Errorf("open postgres pool: %w", err)
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
@@ -62,10 +62,10 @@ func NewPostgres(ctx context.Context, dsn string) (*Postgres, error) {
 	return pg, nil
 }
 
-// enabled cho biết store có kết nối thật hay không.
+// enabled reports whether the store has an active database pool.
 func (p *Postgres) enabled() bool { return p != nil && p.pool != nil }
 
-// Close đóng pool.
+// Close closes the underlying connection pool.
 func (p *Postgres) Close() {
 	if p.enabled() {
 		p.pool.Close()
@@ -85,18 +85,18 @@ CREATE TABLE IF NOT EXISTS photos (
     uploaded_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS photos_taken_at_idx ON photos (taken_at DESC);
--- yyyymm + dedup toàn cục: cột thùng rác, con trỏ tới bản gốc, và chỉ mục
--- sha256 KHÔNG unique (bản gốc và bản trùng dùng chung hash).
+-- yyyymm + global dedup: trash flag, pointer to original, and a non-unique
+-- sha256 index (originals and duplicates share the same hash).
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS is_trash BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS dup_of BIGINT;
 CREATE INDEX IF NOT EXISTS photos_sha256_idx ON photos (sha256);
--- M2: đường dẫn logic app nhìn thấy (vd "me/Photos/x.jpg"), tách khỏi đường dẫn
--- vật lý rel_path ("photos/<yyyymm>/x.jpg"). Dùng để PROPFIND liệt kê lại cây
--- thư mục mà app đã upload. Index phục vụ tra cứu theo tiền tố thư mục.
+-- M2: logical path exposed to the app (e.g. "me/Photos/x.jpg"), decoupled from
+-- physical rel_path ("photos/<yyyymm>/x.jpg"). Used by PROPFIND to reconstruct
+-- the uploaded folder tree. Indexed for directory prefix lookups.
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS logical_path TEXT;
 CREATE INDEX IF NOT EXISTS photos_logical_path_idx ON photos (logical_path);
--- Gallery: kích thước ảnh (đo lười lúc xem, lưu lại để không đo lần hai) và
--- index cho phân trang keyset (taken_at, id) trên ảnh không-rác.
+-- Gallery: image dimensions (measured lazily on view and cached) and a partial
+-- index for keyset pagination (taken_at, id) over active (non-trash) photos.
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS width INT NOT NULL DEFAULT 0;
 ALTER TABLE photos ADD COLUMN IF NOT EXISTS height INT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS photos_active_taken_idx ON photos (taken_at DESC, id DESC) WHERE is_trash = false;
@@ -105,14 +105,14 @@ CREATE INDEX IF NOT EXISTS photos_active_taken_idx ON photos (taken_at DESC, id 
 	return err
 }
 
-// UpsertPhoto ghi hoặc cập nhật một bản ghi ảnh theo rel_path.
+// UpsertPhoto inserts or updates a photo record keyed by rel_path.
 func (p *Postgres) UpsertPhoto(ctx context.Context, ph Photo) error {
 	_, err := p.UpsertPhotoID(ctx, ph)
 	return err
 }
 
-// UpsertPhotoID giống UpsertPhoto nhưng trả id của bản ghi (0 nếu PG chưa cấu
-// hình). id được trả cho app qua header OC-FileId sau khi upload.
+// UpsertPhotoID behaves like UpsertPhoto and returns the record ID (0 if Postgres is disabled).
+// The ID is returned to the app in the OC-FileId header after upload.
 func (p *Postgres) UpsertPhotoID(ctx context.Context, ph Photo) (int64, error) {
 	if !p.enabled() {
 		return 0, nil
@@ -137,7 +137,7 @@ RETURNING id;
 	return id, err
 }
 
-// GetByRelPath trả bản ghi theo đường dẫn tương đối (dùng để chống trùng).
+// GetByRelPath fetches a record by its physical relative path (used for deduplication and verification).
 func (p *Postgres) GetByRelPath(ctx context.Context, relPath string) (*Photo, error) {
 	if !p.enabled() {
 		return nil, nil
@@ -159,8 +159,8 @@ FROM photos WHERE rel_path = $1;
 	return &ph, nil
 }
 
-// GetByLogicalPath trả bản ghi (không thùng rác) theo đường dẫn logic app dùng,
-// ví dụ "me/Photos/IMG_0001.jpg". Dùng cho GET/DELETE/MOVE và PROPFIND trên file.
+// GetByLogicalPath fetches an active (non-trash) record by its app-facing logical path,
+// e.g. "me/Photos/IMG_0001.jpg". Used by GET, DELETE, MOVE, and file-level PROPFIND.
 func (p *Postgres) GetByLogicalPath(ctx context.Context, logicalPath string) (*Photo, error) {
 	if !p.enabled() {
 		return nil, nil
@@ -183,9 +183,9 @@ ORDER BY uploaded_at DESC LIMIT 1;
 	return &ph, nil
 }
 
-// ListByLogicalPrefix trả các ảnh (không thùng rác) có logical_path bắt đầu bằng
-// prefix (đã kèm dấu "/" cuối do caller). Dùng để PROPFIND liệt kê con của một
-// thư mục logic. Trả tối đa limit bản ghi, mới nhất trước.
+// ListByLogicalPrefix returns active (non-trash) photos whose logical_path starts with
+// prefix (trailing "/" supplied by caller). Used by PROPFIND to list children of a logical
+// directory. Returns at most limit records, newest first.
 func (p *Postgres) ListByLogicalPrefix(ctx context.Context, prefix string, limit int) ([]Photo, error) {
 	if !p.enabled() {
 		return nil, nil
@@ -197,7 +197,7 @@ WHERE is_trash = false AND logical_path LIKE $1
 ORDER BY taken_at DESC
 LIMIT $2;
 `
-	// Escape ký tự đặc biệt của LIKE trong prefix để tránh khớp sai.
+	// Escape SQL LIKE wildcards in prefix to prevent unintended matches.
 	esc := escapeLike(prefix)
 	rows, err := p.pool.Query(ctx, q, esc+"%", limit)
 	if err != nil {
@@ -216,9 +216,9 @@ LIMIT $2;
 	return out, rows.Err()
 }
 
-// UpdateLogicalPath đổi logical_path (và original_name) của một bản ghi theo
-// rel_path vật lý. Dùng cho MOVE: file vật lý ở nguyên chỗ (layout yyyymm độc
-// lập với tên logic), chỉ cập nhật ánh xạ logic.
+// UpdateLogicalPath updates logical_path and original_name for a record identified by physical
+// rel_path. Used by MOVE: the physical file stays put (yyyymm layout is independent of logical
+// names), and only the logical mapping changes.
 func (p *Postgres) UpdateLogicalPath(ctx context.Context, relPath, newLogicalPath, newOriginalName string) error {
 	if !p.enabled() {
 		return nil
@@ -230,8 +230,7 @@ func (p *Postgres) UpdateLogicalPath(ctx context.Context, relPath, newLogicalPat
 	return err
 }
 
-// escapeLike thoát các ký tự đặc biệt của toán tử LIKE (\, %, _) để prefix được
-// so khớp theo nghĩa đen.
+// escapeLike escapes SQL LIKE metacharacters (\, %, _) so prefixes match literally.
 func escapeLike(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `%`, `\%`)
@@ -239,7 +238,7 @@ func escapeLike(s string) string {
 	return s
 }
 
-// ListByDate trả các ảnh có taken_at trong [from, to), mới nhất trước.
+// ListByDate returns active photos with taken_at in [from, to), newest first.
 func (p *Postgres) ListByDate(ctx context.Context, from, to time.Time, limit int) ([]Photo, error) {
 	if !p.enabled() {
 		return nil, nil
@@ -268,7 +267,7 @@ LIMIT $3;
 	return out, rows.Err()
 }
 
-// ListAll trả toàn bộ ảnh (không gồm thùng rác), mới nhất trước.
+// ListAll returns all active (non-trash) photos, newest first.
 func (p *Postgres) ListAll(ctx context.Context, limit int) ([]Photo, error) {
 	if !p.enabled() {
 		return nil, nil
@@ -294,8 +293,8 @@ FROM photos WHERE is_trash = false ORDER BY taken_at DESC LIMIT $1;
 	return out, rows.Err()
 }
 
-// GetBySHA256 trả bản gốc (tạo sớm nhất) có cùng hash — dùng để phát hiện trùng
-// file toàn cục. Không có → nil, nil.
+// GetBySHA256 returns the earliest uploaded record matching hash for global deduplication.
+// Returns (nil, nil) if no match is found.
 func (p *Postgres) GetBySHA256(ctx context.Context, hash string) (*Photo, error) {
 	if !p.enabled() {
 		return nil, nil
@@ -317,7 +316,7 @@ FROM photos WHERE sha256 = $1 ORDER BY uploaded_at ASC LIMIT 1;
 	return &ph, nil
 }
 
-// ListTrash trả các bản ghi trong thùng rác, mới nhất trước.
+// ListTrash returns trashed records, newest first.
 func (p *Postgres) ListTrash(ctx context.Context, limit int) ([]Photo, error) {
 	if !p.enabled() {
 		return nil, nil
@@ -343,7 +342,7 @@ FROM photos WHERE is_trash = true ORDER BY taken_at DESC LIMIT $1;
 	return out, rows.Err()
 }
 
-// GetByID trả bản ghi theo ID (dùng để tra tên bản gốc từ dup_of trong trang rác).
+// GetByID fetches a record by ID (used on the trash view to resolve original filenames via dup_of).
 func (p *Postgres) GetByID(ctx context.Context, id int64) (*Photo, error) {
 	if !p.enabled() {
 		return nil, nil
@@ -365,7 +364,7 @@ FROM photos WHERE id = $1;
 	return &ph, nil
 }
 
-// DeletePhotoByID xoá một bản ghi theo ID (xoá vĩnh viễn khỏi chỉ mục).
+// DeletePhotoByID permanently deletes a record by ID from the index.
 func (p *Postgres) DeletePhotoByID(ctx context.Context, id int64) error {
 	if !p.enabled() {
 		return nil
@@ -374,7 +373,7 @@ func (p *Postgres) DeletePhotoByID(ctx context.Context, id int64) error {
 	return err
 }
 
-// DeletePhotoByRelPath xoá một bản ghi theo rel_path.
+// DeletePhotoByRelPath deletes a record by rel_path.
 func (p *Postgres) DeletePhotoByRelPath(ctx context.Context, rel string) error {
 	if !p.enabled() {
 		return nil
@@ -383,9 +382,8 @@ func (p *Postgres) DeletePhotoByRelPath(ctx context.Context, rel string) error {
 	return err
 }
 
-// SetTrashState cập nhật rel_path, is_trash và dup_of cho bản ghi đang khôi phục
-// (hoặc đưa vào thùng rác). oldRelPath định vị bản ghi, newRelPath là vị trí mới
-// trên đĩa sau khi di chuyển.
+// SetTrashState updates rel_path, is_trash, and dup_of when restoring or trashing a record.
+// oldRelPath locates the row; newRelPath is its new physical path after moving on disk.
 func (p *Postgres) SetTrashState(ctx context.Context, oldRelPath, newRelPath string, isTrash bool, dupOf *int64) error {
 	if !p.enabled() {
 		return nil
@@ -397,7 +395,7 @@ func (p *Postgres) SetTrashState(ctx context.Context, oldRelPath, newRelPath str
 	return err
 }
 
-// DeleteNotIn xoá các bản ghi mà rel_path không nằm trong tập keep (dùng cho reindex).
+// DeleteNotIn deletes records whose rel_path is not in keep (used during reindex).
 func (p *Postgres) DeleteNotIn(ctx context.Context, keep map[string]struct{}) (int64, error) {
 	if !p.enabled() {
 		return 0, nil
@@ -433,15 +431,15 @@ func (p *Postgres) DeleteNotIn(ctx context.Context, keep map[string]struct{}) (i
 	return n, nil
 }
 
-// PageCursor là vị trí phân trang keyset: lấy các ảnh "cũ hơn" (taken_at, id).
+// PageCursor represents a keyset pagination cursor for fetching photos older than (taken_at, id).
 type PageCursor struct {
 	TakenAt time.Time
 	ID      int64
 }
 
-// ListPage trả một trang ảnh không-rác, mới nhất trước, dùng phân trang keyset
-// (không OFFSET) nên trang thứ 200 vẫn nhanh như trang đầu. after=nil → trang
-// đầu. from/to (nil = không lọc) giới hạn taken_at trong [from, to).
+// ListPage returns a page of active (non-trash) photos, newest first, using keyset pagination
+// (no OFFSET) so deep pages remain fast. after=nil fetches the first page; non-nil from/to
+// bounds restrict taken_at to [from, to).
 func (p *Postgres) ListPage(ctx context.Context, after *PageCursor, from, to *time.Time, limit int) ([]Photo, error) {
 	if !p.enabled() {
 		return nil, nil
@@ -478,9 +476,9 @@ LIMIT $5;
 	return out, rows.Err()
 }
 
-// SearchMedia phục vụ WebDAV SEARCH (tab Media của app): ảnh/video không-rác có
-// logical_path bắt đầu bằng prefix (đã kèm "/"), taken_at trong [from, to]
-// (nil = không giới hạn), mới nhất trước.
+// SearchMedia serves WebDAV SEARCH (the app's Media tab): active image/video records whose
+// logical_path starts with prefix (including trailing "/") and taken_at falls in [from, to]
+// (nil = unbounded), newest first.
 func (p *Postgres) SearchMedia(ctx context.Context, prefix string, from, to *time.Time, limit int) ([]Photo, error) {
 	if !p.enabled() {
 		return nil, nil
@@ -513,9 +511,9 @@ LIMIT $4;
 	return out, rows.Err()
 }
 
-// SetDimensionsIfUnknown lưu kích thước cho rel_path CHỈ KHI chưa có kích thước
-// hợp lệ (width <= 0). Dùng khi sinh thumbnail: không ghi đè số đo chính xác
-// từ header ảnh; -1 đánh dấu "không tạo được thumbnail" để bộ sinh nền bỏ qua.
+// SetDimensionsIfUnknown stores dimensions for rel_path only when valid dimensions are not
+// yet recorded (width <= 0). Used during thumbnail generation so exact header-measured
+// dimensions are not overwritten; -1 marks an unthumbnailable file so background workers skip it.
 func (p *Postgres) SetDimensionsIfUnknown(ctx context.Context, relPath string, width, height int) error {
 	if !p.enabled() {
 		return nil
@@ -526,7 +524,7 @@ func (p *Postgres) SetDimensionsIfUnknown(ctx context.Context, relPath string, w
 	return err
 }
 
-// SetDimensions lưu kích thước hiển thị đã đo của một ảnh (-1,-1 = không đo được).
+// SetDimensions saves measured display dimensions for a photo (-1, -1 = unmeasurable).
 func (p *Postgres) SetDimensions(ctx context.Context, id int64, width, height int) error {
 	if !p.enabled() {
 		return nil
@@ -535,7 +533,7 @@ func (p *Postgres) SetDimensions(ctx context.Context, id int64, width, height in
 	return err
 }
 
-// CountByTrash đếm số bản ghi trong thùng rác (trash=true) hoặc ảnh thường (false).
+// CountByTrash counts records in trash (trash=true) or active photos (trash=false).
 func (p *Postgres) CountByTrash(ctx context.Context, trash bool) (int64, error) {
 	if !p.enabled() {
 		return 0, nil
@@ -545,7 +543,7 @@ func (p *Postgres) CountByTrash(ctx context.Context, trash bool) (int64, error) 
 	return n, err
 }
 
-// Count trả tổng số ảnh đã index.
+// Count returns the total number of indexed photos.
 func (p *Postgres) Count(ctx context.Context) (int64, error) {
 	if !p.enabled() {
 		return 0, nil

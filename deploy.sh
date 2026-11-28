@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 #
-# deploy.sh — build và chạy photovault trên Ubuntu.
+# deploy.sh — build and run PhotoVault on Linux/Ubuntu.
 #
-# Dùng:
-#   ./deploy.sh              build (tidy + vet + build 3 binary) rồi CHẠY server
-#   ./deploy.sh build        chỉ build, không chạy
-#   ./deploy.sh run          chạy server (build nếu chưa có binary)
-#   ./deploy.sh verify       build rồi chạy lệnh verify (kiểm tra toàn vẹn)
-#   ./deploy.sh reindex      build rồi chạy lệnh reindex (dựng lại index từ đĩa)
-#   ./deploy.sh install-service   cài systemd service để chạy nền + tự khởi động
+# Usage:
+#   ./deploy.sh                   build (tidy + vet + 3 binaries) then RUN server
+#   ./deploy.sh build             build only
+#   ./deploy.sh run               run server (builds first if binaries are missing)
+#   ./deploy.sh verify            build and run verify (SHA-256 integrity check)
+#   ./deploy.sh reindex           build and run reindex (rebuild Postgres index from disk)
+#   ./deploy.sh install-service   install and enable systemd service
 #
-# Mọi tham số kết nối (Postgres/Redis/IP/cổng/TLS) đọc từ file .env (xem .env.example).
+# All connection settings (Postgres/Redis/IP/port/TLS) are read from .env (see .env.example).
 
 set -euo pipefail
 
-# ---- Thư mục dự án = nơi đặt script này ----
+# ---- Project directory = directory containing this script ----
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
@@ -23,30 +23,30 @@ SERVER_BIN="$BIN_DIR/server"
 VERIFY_BIN="$BIN_DIR/verify"
 REINDEX_BIN="$BIN_DIR/reindex"
 
-# ---- Màu cho log ----
+# ---- Log helpers ----
 c_info()  { printf '\033[1;34m[deploy]\033[0m %s\n' "$*"; }
 c_ok()    { printf '\033[1;32m[deploy]\033[0m %s\n' "$*"; }
 c_warn()  { printf '\033[1;33m[deploy]\033[0m %s\n' "$*"; }
 c_err()   { printf '\033[1;31m[deploy]\033[0m %s\n' "$*" >&2; }
 
-# ---- Kiểm tra Go ----
+# ---- Check Go toolchain ----
 require_go() {
   if ! command -v go >/dev/null 2>&1; then
-    c_err "Chưa cài Go. Cài bằng:  sudo snap install go --classic   (hoặc theo https://go.dev/dl)"
+    c_err "Go is not installed. Install via:  sudo snap install go --classic   (or https://go.dev/dl)"
     exit 1
   fi
   c_info "Go: $(go version)"
 }
 
-# ---- Kiểm tra .env ----
+# ---- Check .env ----
 require_env() {
   if [[ ! -f "$SCRIPT_DIR/.env" ]]; then
     if [[ -f "$SCRIPT_DIR/.env.example" ]]; then
-      c_warn ".env chưa có — đang tạo từ .env.example. HÃY MỞ .env ĐIỀN GIÁ TRỊ THẬT rồi chạy lại."
+      c_warn ".env not found — created from .env.example. Edit .env with real values and re-run."
       cp "$SCRIPT_DIR/.env.example" "$SCRIPT_DIR/.env"
       exit 1
     fi
-    c_err "Thiếu cả .env lẫn .env.example."
+    c_err "Both .env and .env.example are missing."
     exit 1
   fi
 }
@@ -56,51 +56,51 @@ do_build() {
   require_go
   mkdir -p "$BIN_DIR"
 
-  c_info "go mod tidy (tải dependency + sinh go.sum)…"
+  c_info "go mod tidy (downloading dependencies & updating go.sum)..."
   go mod tidy
 
-  c_info "go vet…"
+  c_info "go vet..."
   go vet ./...
 
-  c_info "build server / verify / reindex…"
-  # CGO tắt để ra binary tĩnh, dễ mang đi.
+  c_info "building server / verify / reindex..."
+  # Disable CGO for portable static binaries.
   CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$SERVER_BIN"  ./cmd/server
   CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$VERIFY_BIN"  ./cmd/verify
   CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$REINDEX_BIN" ./cmd/reindex
 
-  c_ok "Build xong → $BIN_DIR"
+  c_ok "Build complete -> $BIN_DIR"
 }
 
 ensure_built() {
   if [[ ! -x "$SERVER_BIN" ]]; then
-    c_info "Chưa có binary — build trước."
+    c_info "Binaries not found — building first."
     do_build
   fi
 }
 
-# ---- Chạy server ----
+# ---- Run commands ----
 do_run() {
   require_env
   ensure_built
-  c_info "Chạy server… (Ctrl+C để dừng)"
+  c_info "Starting server... (Ctrl+C to stop)"
   exec "$SERVER_BIN" -env "$SCRIPT_DIR/.env"
 }
 
 do_verify() {
   require_env
   ensure_built
-  c_info "Chạy verify…"
+  c_info "Running verify..."
   exec "$VERIFY_BIN" -env "$SCRIPT_DIR/.env"
 }
 
 do_reindex() {
   require_env
   ensure_built
-  c_info "Chạy reindex…"
+  c_info "Running reindex..."
   exec "$REINDEX_BIN" -env "$SCRIPT_DIR/.env"
 }
 
-# ---- Cài systemd service (chạy nền + tự khởi động cùng máy) ----
+# ---- Install systemd service ----
 do_install_service() {
   require_env
   do_build
@@ -108,10 +108,10 @@ do_install_service() {
   local unit="/etc/systemd/system/photovault.service"
   local user; user="$(id -un)"
 
-  c_info "Tạo systemd unit tại $unit (cần sudo)…"
+  c_info "Writing systemd unit at $unit (requires sudo)..."
   sudo tee "$unit" >/dev/null <<EOF
 [Unit]
-Description=photovault (backup RAW ảnh iPhone)
+Description=PhotoVault (Nextcloud-compatible raw photo backup server)
 After=network-online.target
 Wants=network-online.target
 
@@ -122,7 +122,7 @@ WorkingDirectory=$SCRIPT_DIR
 ExecStart=$SERVER_BIN -env $SCRIPT_DIR/.env
 Restart=on-failure
 RestartSec=3
-# Bảo vệ cơ bản
+# Basic hardening
 NoNewPrivileges=true
 ProtectSystem=full
 
@@ -132,10 +132,10 @@ EOF
 
   sudo systemctl daemon-reload
   sudo systemctl enable --now photovault.service
-  c_ok "Đã cài và khởi động service. Xem log:  journalctl -u photovault -f"
+  c_ok "Service installed and started. View logs:  journalctl -u photovault -f"
 }
 
-# ---- Điều phối ----
+# ---- Dispatch ----
 cmd="${1:-deploy}"
 case "$cmd" in
   deploy)          do_build; do_run ;;
@@ -145,8 +145,8 @@ case "$cmd" in
   reindex)         do_reindex ;;
   install-service) do_install_service ;;
   *)
-    c_err "Lệnh không hợp lệ: $cmd"
-    echo "Dùng: $0 [deploy|build|run|verify|reindex|install-service]" >&2
+    c_err "Unknown command: $cmd"
+    echo "Usage: $0 [deploy|build|run|verify|reindex|install-service]" >&2
     exit 1
     ;;
 esac

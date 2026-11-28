@@ -1,20 +1,20 @@
-// Gallery kiểu justified cho PhotoVault.
+// Justified gallery for PhotoVault.
 //
-// - Bố cục: port thuật toán xếp hàng của Justified Gallery (row-layout.ts):
-//   dồn ảnh vào hàng tới khi đủ rộng, rồi co chiều cao hàng để lấp kín chiều ngang.
-// - Cuộn vô hạn: tải từng trang qua /api/photos (phân trang keyset).
-// - Ảo hoá: chỉ giữ trên DOM các hàng gần màn hình; hàng ra xa bị gỡ (trình duyệt
-//   giải phóng ảnh). Nhờ vậy 20k ảnh không làm nặng trình duyệt.
+// - Layout: port of Justified Gallery's row-layout algorithm (row-layout.ts):
+//   pack photos into a row until wide enough, then scale row height to fill width.
+// - Infinite scroll: loads pages incrementally via /api/photos (keyset pagination).
+// - Virtualization: keeps only rows near the viewport in the DOM; distant rows are
+//   removed (letting the browser release decoded images), so 20k photos stay lightweight.
 (() => {
   'use strict';
 
   const root = document.getElementById('gallery');
   if (!root) return;
 
-  const PAGE = 150; // số ảnh mỗi lần tải
-  const MARGIN = 4; // khoảng cách giữa ảnh (px)
-  const MONTH_H = 44; // chiều cao tiêu đề tháng (px)
-  const JUSTIFY_THRESHOLD = 0.9; // hàng cuối đủ ≥90% chiều ngang thì vẫn kéo đều
+  const PAGE = 150; // number of photos per fetch
+  const MARGIN = 4; // gap between photos (px)
+  const MONTH_H = 44; // month heading height (px)
+  const JUSTIFY_THRESHOLD = 0.9; // justify the last row if it reaches ≥90% width
 
   const dateFilter = root.dataset.date || '';
   const statusEl = document.getElementById('gallery-status');
@@ -29,11 +29,11 @@
   let loading = false;
   let retryAt = 0;
   let layout = { blocks: [], height: 0, width: 0 };
-  const live = new Map(); // khoá → phần tử đang có trên DOM
+  const live = new Map(); // key → currently mounted DOM element
 
-  // Tải theo viewport: ô được tạo sẵn trong vùng đệm (rẻ, chỉ là thẻ rỗng),
-  // nhưng ảnh CHỈ được request khi ô sắp vào màn hình (cách 300px). Cuộn nhanh
-  // qua thì ô bị gỡ trước khi kịp request → server không phải làm vô ích.
+  // Viewport loading: tiles are pre-created in the buffer (cheap empty elements),
+  // but images are ONLY requested when a tile nears the viewport (within 300px).
+  // Fast scrolling removes tiles before they ever request → no wasted server work.
   const io = new IntersectionObserver(
     (entries) => {
       for (const e of entries) {
@@ -49,7 +49,7 @@
     { rootMargin: '300px 0px' }
   );
 
-  // Gỡ ô khỏi DOM; ảnh đang tải dở thì huỷ request luôn.
+  // Remove tile from DOM; abort any in-flight image request.
   function dropTile(el) {
     io.unobserve(el);
     const img = el.querySelector('img');
@@ -66,9 +66,13 @@
     return i >= 0 ? name.slice(i + 1).toUpperCase() : '';
   };
   const formatSize = (kb) => (kb >= 1024 ? (kb / 1024).toFixed(1) + ' MB' : kb + ' KB');
+  const MONTHS = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December',
+  ];
   const monthLabel = (key) => {
     const [y, m] = key.split('-');
-    return 'Tháng ' + Number(m) + ', ' + y;
+    return (MONTHS[Number(m) - 1] || m) + ' ' + y;
   };
   const rootTop = () => root.getBoundingClientRect().top + window.scrollY;
   const headerH = () => (header ? header.offsetHeight : 0);
@@ -76,11 +80,11 @@
     statusEl.textContent = text;
   };
 
-  // ---- Bố cục ----
+  // ---- Layout ----
 
-  // Dựng toàn bộ bố cục cho các ảnh đã tải: danh sách "khối" theo thứ tự dọc,
-  // mỗi khối là tiêu đề tháng hoặc một hàng ảnh. Chỉ là phép tính số học, 20k
-  // ảnh vẫn chạy trong vài mili-giây.
+  // Build the entire layout for loaded photos: a vertical list of "blocks", where
+  // each block is a month heading or a photo row. Pure arithmetic — handles 20k
+  // photos in a few milliseconds.
   function computeLayout(width) {
     const rh = rowHeightFor(width);
     const maxRH = rh * 1.5;
@@ -95,7 +99,7 @@
       const avail = width - MARGIN * (row.length - 1);
       let h = avail / rowAR;
       let justify = true;
-      // Hàng cuối (của tháng hoặc của phần đã tải) còn thưa: giữ cao chuẩn, căn trái.
+      // Sparse last row (of a month or of loaded items): keep target height, left-align.
       if (isLast && (rowAR * rh) / avail < JUSTIFY_THRESHOLD) {
         h = rh;
         justify = false;
@@ -109,7 +113,7 @@
       let x = 0;
       row.forEach((idx, i) => {
         let w = Math.round(ratioOf(items[idx]) * h);
-        if (justify && i === row.length - 1) w = width - x; // khử sai số làm tròn
+        if (justify && i === row.length - 1) w = width - x; // absorb rounding error
         w = Math.max(1, w);
         tiles.push({ idx, x, w });
         x += w + MARGIN;
@@ -136,9 +140,9 @@
     return { blocks, height: y, width };
   }
 
-  // ---- Render (ảo hoá) ----
+  // ---- Render (virtualized) ----
 
-  // Khối đầu tiên có đáy ≥ y (tìm nhị phân).
+  // First block whose bottom ≥ y (binary search).
   function firstBlockFrom(y) {
     const b = layout.blocks;
     let lo = 0;
@@ -167,7 +171,7 @@
     a.dataset.idx = String(idx);
     a.title = it.name;
 
-    // Ô thay thế nằm dưới cùng: hiện khi chưa có / không có thumbnail.
+    // Underlying placeholder: visible while thumbnail is loading or unavailable.
     const ph = document.createElement('span');
     ph.className = 'jg-ph';
     const ext = document.createElement('span');
@@ -182,7 +186,7 @@
       img.alt = it.name;
       img.addEventListener('load', () => a.classList.add('loaded'), { once: true });
       img.addEventListener('error', () => a.classList.add('broken'), { once: true });
-      img.dataset.src = thumbURL(it); // request khi vào viewport (xem io ở trên)
+      img.dataset.src = thumbURL(it); // requested on viewport entry (see io above)
       a.appendChild(img);
       io.observe(a);
     }
@@ -202,7 +206,7 @@
 
   function render() {
     const top = rootTop();
-    const buffer = window.innerHeight; // vùng đệm DOM (ảnh chỉ tải khi vào viewport)
+    const buffer = window.innerHeight; // DOM buffer (images only load on viewport entry)
     const from = window.scrollY - top - buffer;
     const to = window.scrollY - top + window.innerHeight + buffer;
     const keep = new Set();
@@ -235,7 +239,7 @@
         }
       }
     }
-    // Gỡ phần tử ra xa màn hình → trình duyệt huỷ tải/giải phóng ảnh.
+    // Unmount elements far from the viewport → browser aborts loads / frees images.
     for (const [key, el] of live) {
       if (!keep.has(key)) {
         dropTile(el);
@@ -252,7 +256,7 @@
     render();
   }
 
-  // Chỉ số ảnh đầu tiên đang nhìn thấy (giữ vị trí khi đổi kích thước cửa sổ).
+  // Index of the first currently visible photo (preserves scroll position on resize).
   function topVisibleIdx() {
     const y = window.scrollY - rootTop() + headerH();
     for (let i = firstBlockFrom(y); i < layout.blocks.length; i++) {
@@ -269,17 +273,17 @@
     return null;
   }
 
-  // ---- Tải dữ liệu ----
+  // ---- Data loading ----
 
   const emptyText = () =>
     dateFilter
-      ? 'Không có ảnh nào trong ngày này.'
-      : 'Chưa có ảnh nào. Bật Auto Upload trên app Nextcloud để bắt đầu backup.';
+      ? 'No photos found for this date.'
+      : 'No photos yet. Enable Auto Upload in the Nextcloud app to start backing up.';
 
   async function loadMore() {
     if (loading || done || Date.now() < retryAt) return;
     loading = true;
-    setStatus('Đang tải…');
+    setStatus('Loading…');
     try {
       const qs = new URLSearchParams({ limit: String(PAGE) });
       if (nextCursor) qs.set('cursor', nextCursor);
@@ -293,15 +297,15 @@
       nextCursor = data.next || '';
       done = !nextCursor;
       relayout();
-      setStatus(done ? (items.length ? `Đã hiện hết ${items.length} mục.` : emptyText()) : '');
+      setStatus(done ? (items.length ? `All ${items.length} items shown.` : emptyText()) : '');
     } catch (err) {
       retryAt = Date.now() + 3000;
-      setStatus('Không tải được ảnh (' + err.message + '). Đang thử lại…');
+      setStatus('Failed to load photos (' + err.message + '). Retrying…');
       setTimeout(maybeLoadMore, 3100);
     } finally {
       loading = false;
     }
-    // Nội dung chưa lấp đầy màn hình → tải tiếp.
+    // Content does not fill the viewport yet → load more.
     if (!done) requestAnimationFrame(maybeLoadMore);
   }
 
@@ -311,7 +315,7 @@
     if (window.scrollY + window.innerHeight * 3 >= bottom) loadMore();
   }
 
-  // ---- Sự kiện ----
+  // ---- Events ----
 
   let ticking = false;
   window.addEventListener(
@@ -344,7 +348,7 @@
   canvas.addEventListener('click', (e) => {
     const a = e.target.closest('.jg-tile');
     if (!a) return;
-    // Ctrl/Cmd/Shift-click hoặc chuột giữa: để trình duyệt mở tab mới như link thường.
+    // Ctrl/Cmd/Shift-click or middle-click: let the browser open a new tab as a normal link.
     if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     openLightbox(Number(a.dataset.idx));
@@ -366,7 +370,7 @@
     const msg = document.createElement('p');
     msg.className = 'lb-msg';
     msg.textContent =
-      'Trình duyệt không xem trước được định dạng ' + extOf(it.name) + '. Bấm "Mở file gốc" để tải về.';
+      'Your browser cannot preview ' + extOf(it.name) + ' files. Click "Open original" to download.';
     return msg;
   }
 
@@ -388,8 +392,8 @@
       el.alt = it.name;
       el.decoding = 'async';
       if (it.thumb) {
-        // Hiện thumbnail (đã cache) ngay, rồi thay bằng ảnh gốc khi tải xong.
-        // Ảnh gốc trình duyệt không đọc được (HEIC trên Chrome) → giữ thumbnail.
+        // Show the cached thumbnail immediately, then swap in the full image once loaded.
+        // If the browser cannot decode the original (e.g. HEIC on Chrome), keep the thumbnail.
         el.src = thumbURL(it);
         const full = new Image();
         full.addEventListener('load', () => {
@@ -406,7 +410,7 @@
     lbOpen.href = mediaURL(it);
     lbPrev.disabled = idx === 0;
     lbNext.disabled = idx === items.length - 1 && done;
-    if (idx >= items.length - 5) loadMore(); // sắp hết phần đã tải → tải trước
+    if (idx >= items.length - 5) loadMore(); // nearing end of loaded items → prefetch
   }
 
   function openLightbox(idx) {
@@ -420,7 +424,7 @@
   function closeLightbox() {
     lb.hidden = true;
     document.body.classList.remove('lb-active');
-    lbStage.replaceChildren(); // gỡ video → dừng phát
+    lbStage.replaceChildren(); // detach video → stop playback
     lbIdx = -1;
     if (lastFocus && document.contains(lastFocus)) lastFocus.focus();
   }

@@ -1,4 +1,4 @@
-// Package httpx chứa middleware và tiện ích HTTP dùng chung.
+// Package httpx provides shared HTTP middleware and JSON/OCS response helpers.
 package httpx
 
 import (
@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// statusRecorder bọc ResponseWriter để bắt status code và số byte đã ghi.
+// statusRecorder wraps http.ResponseWriter to capture status code and bytes written.
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
@@ -28,9 +28,8 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 	return n, err
 }
 
-// LogRequests ghi log mọi request đến. Đây là công cụ debug handshake quan trọng
-// nhất: khi app iOS từ chối, log cho biết chính xác nó gọi method/path/header gì
-// và server trả về status nào, theo đúng thứ tự.
+// LogRequests logs every incoming HTTP request with method, path, status,
+// duration, user-agent, and OCS header — useful for debugging Nextcloud handshakes.
 func LogRequests(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()

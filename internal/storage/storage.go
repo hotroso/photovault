@@ -17,22 +17,22 @@ import (
 	"time"
 )
 
-// Storage quản lý một thư mục gốc chứa dữ liệu raw.
+// Storage manages a root directory holding raw media data.
 type Storage struct {
 	root string
 
-	// placeMu khoá bước "chọn tên + rename vào đích". Nếu không khoá, hai file
-	// cùng tên khác nội dung đặt song song có thể cùng thấy tên còn trống, và
-	// os.Rename của bên sau sẽ GHI ĐÈ file của bên trước.
+	// placeMu serializes the "pick filename + rename into destination" step. Without it,
+	// two concurrent uploads with the same name and different contents could both see the
+	// name as available, and the second os.Rename would overwrite the first file.
 	placeMu sync.Mutex
 }
 
-// New tạo Storage với thư mục gốc (DataDir).
+// New creates a Storage instance rooted at the given directory (DataDir).
 func New(root string) *Storage {
 	return &Storage{root: root}
 }
 
-// Result là kết quả ghi một file.
+// Result holds metadata for a completed file write.
 type Result struct {
 	RelPath string
 	AbsPath string
@@ -40,12 +40,12 @@ type Result struct {
 	SHA256  string
 }
 
-// safeJoin ghép root với relPath đã làm sạch, chống path traversal (../).
+// safeJoin joins root with a cleaned relPath, preventing path traversal (../).
 func (s *Storage) safeJoin(relPath string) (string, error) {
 	clean := filepath.Clean("/" + strings.ReplaceAll(relPath, "\\", "/"))
 	clean = strings.TrimPrefix(clean, "/")
 	abs := filepath.Join(s.root, filepath.FromSlash(clean))
-	// Đảm bảo vẫn nằm trong root.
+	// Ensure the resolved path stays inside root.
 	rootAbs, err := filepath.Abs(s.root)
 	if err != nil {
 		return "", err
@@ -55,27 +55,27 @@ func (s *Storage) safeJoin(relPath string) (string, error) {
 		return "", err
 	}
 	if !strings.HasPrefix(fileAbs, rootAbs) {
-		return "", fmt.Errorf("đường dẫn thoát khỏi thư mục gốc: %s", relPath)
+		return "", fmt.Errorf("path escapes root directory: %s", relPath)
 	}
 	return abs, nil
 }
 
-// WriteAtomic ghi dữ liệu từ src vào relPath theo kiểu atomic, tính SHA-256.
-// Nếu expectedSize >= 0 và kích thước thực khác → lỗi, không rename.
-// mtime (nếu không zero) được áp vào file sau khi ghi (giữ ngày chụp).
+// WriteAtomic streams data from src into relPath atomically while computing SHA-256.
+// If expectedSize >= 0 and the actual byte count differs, it returns an error without renaming.
+// When non-zero, mtime is applied to the final file (preserving the capture timestamp).
 func (s *Storage) WriteAtomic(relPath string, src io.Reader, expectedSize int64, mtime time.Time) (*Result, error) {
 	abs, err := s.safeJoin(relPath)
 	if err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return nil, fmt.Errorf("tạo thư mục: %w", err)
+		return nil, fmt.Errorf("create directory: %w", err)
 	}
 
 	tmp := abs + ".part"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
-		return nil, fmt.Errorf("mở file tạm: %w", err)
+		return nil, fmt.Errorf("open temp file: %w", err)
 	}
 
 	hasher := sha256.New()
@@ -85,7 +85,7 @@ func (s *Storage) WriteAtomic(relPath string, src io.Reader, expectedSize int64,
 	if copyErr != nil {
 		f.Close()
 		_ = os.Remove(tmp)
-		return nil, fmt.Errorf("ghi dữ liệu: %w", copyErr)
+		return nil, fmt.Errorf("write data: %w", copyErr)
 	}
 	if syncErr := f.Sync(); syncErr != nil {
 		f.Close()
@@ -94,17 +94,17 @@ func (s *Storage) WriteAtomic(relPath string, src io.Reader, expectedSize int64,
 	}
 	if closeErr := f.Close(); closeErr != nil {
 		_ = os.Remove(tmp)
-		return nil, fmt.Errorf("đóng file tạm: %w", closeErr)
+		return nil, fmt.Errorf("close temp file: %w", closeErr)
 	}
 
 	if expectedSize >= 0 && n != expectedSize {
 		_ = os.Remove(tmp)
-		return nil, fmt.Errorf("kích thước không khớp: nhận %d, mong đợi %d", n, expectedSize)
+		return nil, fmt.Errorf("size mismatch: got %d, expected %d", n, expectedSize)
 	}
 
 	if err := os.Rename(tmp, abs); err != nil {
 		_ = os.Remove(tmp)
-		return nil, fmt.Errorf("rename atomic: %w", err)
+		return nil, fmt.Errorf("atomic rename: %w", err)
 	}
 
 	if !mtime.IsZero() {
@@ -119,23 +119,23 @@ func (s *Storage) WriteAtomic(relPath string, src io.Reader, expectedSize int64,
 	}, nil
 }
 
-// StageResult là kết quả của bước staging: file đã ghi xuống .staging/, đã biết
-// SHA-256, nhưng CHƯA được đặt vào photos/ hay recyclebin/. Caller dùng hash này
-// để tra cứu trùng lặp toàn cục trước khi quyết định đích đến.
+// StageResult holds the output of the staging step: the file has been written under
+// .staging/ and its SHA-256 is known, but it has not yet been placed into photos/ or
+// recyclebin/. Callers use this hash for global deduplication before picking a destination.
 type StageResult struct {
-	TempRel string // đường dẫn tương đối tới file staging, ví dụ ".staging/ab12cd.part"
+	TempRel string // relative path to the staged file, e.g. ".staging/ab12cd.part"
 	Size    int64
 	SHA256  string
 }
 
-// StageTemp stream dữ liệu từ src vào một file tạm trong .staging/, tính SHA-256
-// trong lúc ghi (đọc một lần duy nhất) rồi fsync. KHÔNG rename — đích đến được
-// quyết định sau ở FinalizeStaged dựa trên hash. Dùng cho luồng dedup.
-// Nếu expectedSize >= 0 và kích thước thực khác → xoá file tạm và trả lỗi.
+// StageTemp streams src into a temporary file under .staging/, computes SHA-256 in a
+// single pass, and calls fsync. It does not rename — FinalizeStaged chooses the final
+// destination based on the hash for deduplication.
+// If expectedSize >= 0 and the actual byte count differs, the temp file is removed and an error is returned.
 func (s *Storage) StageTemp(src io.Reader, expectedSize int64) (*StageResult, error) {
 	var rb [16]byte
 	if _, err := rand.Read(rb[:]); err != nil {
-		return nil, fmt.Errorf("sinh tên tạm: %w", err)
+		return nil, fmt.Errorf("generate temp name: %w", err)
 	}
 	tempRel := filepath.ToSlash(filepath.Join(".staging", hex.EncodeToString(rb[:])+".part"))
 
@@ -144,12 +144,12 @@ func (s *Storage) StageTemp(src io.Reader, expectedSize int64) (*StageResult, er
 		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return nil, fmt.Errorf("tạo thư mục staging: %w", err)
+		return nil, fmt.Errorf("create staging directory: %w", err)
 	}
 
 	f, err := os.OpenFile(abs, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
-		return nil, fmt.Errorf("mở file staging: %w", err)
+		return nil, fmt.Errorf("open staging file: %w", err)
 	}
 
 	hasher := sha256.New()
@@ -159,7 +159,7 @@ func (s *Storage) StageTemp(src io.Reader, expectedSize int64) (*StageResult, er
 	if copyErr != nil {
 		f.Close()
 		_ = os.Remove(abs)
-		return nil, fmt.Errorf("ghi dữ liệu staging: %w", copyErr)
+		return nil, fmt.Errorf("write staging data: %w", copyErr)
 	}
 	if syncErr := f.Sync(); syncErr != nil {
 		f.Close()
@@ -168,12 +168,12 @@ func (s *Storage) StageTemp(src io.Reader, expectedSize int64) (*StageResult, er
 	}
 	if closeErr := f.Close(); closeErr != nil {
 		_ = os.Remove(abs)
-		return nil, fmt.Errorf("đóng file staging: %w", closeErr)
+		return nil, fmt.Errorf("close staging file: %w", closeErr)
 	}
 
 	if expectedSize >= 0 && n != expectedSize {
 		_ = os.Remove(abs)
-		return nil, fmt.Errorf("kích thước không khớp: nhận %d, mong đợi %d", n, expectedSize)
+		return nil, fmt.Errorf("size mismatch: got %d, expected %d", n, expectedSize)
 	}
 
 	return &StageResult{
@@ -183,7 +183,7 @@ func (s *Storage) StageTemp(src io.Reader, expectedSize int64) (*StageResult, er
 	}, nil
 }
 
-// RemoveStaged xoá một file staging (dùng ở nhánh lỗi của caller).
+// RemoveStaged deletes a staged temp file (used on caller error paths).
 func (s *Storage) RemoveStaged(tempRel string) error {
 	abs, err := s.safeJoin(tempRel)
 	if err != nil {
@@ -192,8 +192,7 @@ func (s *Storage) RemoveStaged(tempRel string) error {
 	return os.Remove(abs)
 }
 
-// yyyymmFromTime trả về chuỗi "yyyymm" từ ngày gốc của file. Dùng time.Now()
-// khi t rỗng (không có X-OC-Mtime).
+// yyyymmFromTime formats a timestamp as "yyyymm", falling back to time.Now() when t is zero (no X-OC-Mtime).
 func yyyymmFromTime(t time.Time) string {
 	if t.IsZero() {
 		t = time.Now()
@@ -201,14 +200,14 @@ func yyyymmFromTime(t time.Time) string {
 	return t.Format("200601")
 }
 
-// collisionSafeName chọn một tên file không ghi đè file khác trong destDirAbs.
-//   - Nếu tên còn trống → dùng luôn.
-//   - Nếu đã có file cùng tên nhưng nội dung KHÁC → thử "<stem>_<hash8><ext>",
-//     rồi "<stem>_<hash12><ext>".
-//   - Nếu file cùng tên có nội dung GIỐNG HỆT → tái dùng tên đó (idempotent).
+// collisionSafeName picks a filename in destDirAbs that never overwrites a different file:
+//   - If baseName does not exist, use it directly.
+//   - If a file with baseName exists with different content, try "<stem>_<hash8><ext>",
+//     then "<stem>_<hash12><ext>".
+//   - If a file with baseName exists with identical content, reuse that name (idempotent).
 //
-// So sánh nội dung rẻ trước: so size, chỉ hash file hiện có khi size khớp.
-// Caller PHẢI giữ s.placeMu từ lúc gọi hàm này tới khi rename xong.
+// Content comparison checks size first and only hashes the existing file when sizes match.
+// Callers MUST hold s.placeMu from before calling this function until after renaming.
 func (s *Storage) collisionSafeName(destDirAbs, baseName, fullHash string, size int64) (string, error) {
 	ext := filepath.Ext(baseName)
 	stem := strings.TrimSuffix(baseName, ext)
@@ -225,47 +224,46 @@ func (s *Storage) collisionSafeName(destDirAbs, baseName, fullHash string, size 
 		candAbs := filepath.Join(destDirAbs, name)
 		fi, err := os.Stat(candAbs)
 		if os.IsNotExist(err) {
-			return name, nil // tên còn trống
+			return name, nil // name is free
 		}
 		if err != nil {
-			return "", fmt.Errorf("kiểm tra file đích: %w", err)
+			return "", fmt.Errorf("stat destination file: %w", err)
 		}
 		same, err := sameContent(candAbs, fi.Size(), size, fullHash)
 		if err != nil {
 			return "", err
 		}
 		if same {
-			return name, nil // nội dung trùng khớp → tái dùng (idempotent)
+			return name, nil // identical content -> reuse (idempotent)
 		}
-		// Khác nội dung → thử ứng viên tiếp theo.
+		// Different content -> try the next candidate.
 	}
-	return "", fmt.Errorf("không tìm được tên an toàn cho %q", baseName)
+	return "", fmt.Errorf("could not find collision-safe name for %q", baseName)
 }
 
-// sameContent cho biết file tại abs có nội dung giống hash hay không. So size
-// trước (rẻ), chỉ hash file khi size khớp.
+// sameContent reports whether the file at abs has the same content as fullHash.
+// It compares file size first (cheap) and only hashes the file when sizes match.
 func sameContent(abs string, existingSize, wantSize int64, fullHash string) (bool, error) {
-	// Khác size thì chắc chắn khác nội dung — khỏi đọc file (quan trọng với video lớn).
+	// Different sizes guarantee different content — avoid reading the file (important for large videos).
 	if existingSize != wantSize {
 		return false, nil
 	}
 	f, err := os.Open(abs)
 	if err != nil {
-		return false, fmt.Errorf("mở file đích: %w", err)
+		return false, fmt.Errorf("open destination file: %w", err)
 	}
 	defer f.Close()
 
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return false, fmt.Errorf("hash file đích: %w", err)
+		return false, fmt.Errorf("hash destination file: %w", err)
 	}
 	return hex.EncodeToString(h.Sum(nil)) == fullHash, nil
 }
 
-// FinalizeStaged chuyển file staging vào đích cuối cùng dưới dạng
-// "<destDir>/<yyyymm>/<tên an toàn>". destDir là "photos" hoặc "recyclebin".
-// yyyymm suy từ mtime (ngày gốc) qua yyyymmFromTime. Tên file được chọn bởi
-// collisionSafeName để không bao giờ ghi đè file khác.
+// FinalizeStaged moves a staged file to "<destDir>/<yyyymm>/<safeName>", where destDir is
+// "photos" or "recyclebin" and yyyymm is derived from mtime via yyyymmFromTime.
+// collisionSafeName ensures no existing file with different content is ever overwritten.
 func (s *Storage) FinalizeStaged(tempRel, destDir, baseName, fullHash string, mtime time.Time) (*Result, error) {
 	tempAbs, err := s.safeJoin(tempRel)
 	if err != nil {
@@ -278,15 +276,15 @@ func (s *Storage) FinalizeStaged(tempRel, destDir, baseName, fullHash string, mt
 		return nil, err
 	}
 	if err := os.MkdirAll(destDirAbs, 0o755); err != nil {
-		return nil, fmt.Errorf("tạo thư mục đích: %w", err)
+		return nil, fmt.Errorf("create destination directory: %w", err)
 	}
 
 	tfi, err := os.Stat(tempAbs)
 	if err != nil {
-		return nil, fmt.Errorf("stat file staging: %w", err)
+		return nil, fmt.Errorf("stat staging file: %w", err)
 	}
 
-	// Chọn tên + rename là một khối nguyên tử (xem placeMu).
+	// Name selection and rename must be atomic together (see placeMu).
 	abs, err := func() (string, error) {
 		s.placeMu.Lock()
 		defer s.placeMu.Unlock()
@@ -299,13 +297,12 @@ func (s *Storage) FinalizeStaged(tempRel, destDir, baseName, fullHash string, mt
 		if err != nil {
 			return "", err
 		}
-		// Nếu tái dùng tên có nội dung trùng (idempotent), file đích đã tồn tại và
-		// staging dư thừa → xoá staging, không rename đè.
+		// If reusing an existing file with identical content (idempotent), drop the redundant staged file.
 		if _, statErr := os.Stat(abs); statErr == nil {
 			_ = os.Remove(tempAbs)
 		} else if err := os.Rename(tempAbs, abs); err != nil {
 			_ = os.Remove(tempAbs)
-			return "", fmt.Errorf("rename vào đích: %w", err)
+			return "", fmt.Errorf("rename to destination: %w", err)
 		}
 		return abs, nil
 	}()
@@ -319,7 +316,7 @@ func (s *Storage) FinalizeStaged(tempRel, destDir, baseName, fullHash string, mt
 
 	fi, err := os.Stat(abs)
 	if err != nil {
-		return nil, fmt.Errorf("stat file đích: %w", err)
+		return nil, fmt.Errorf("stat destination file: %w", err)
 	}
 
 	return &Result{
@@ -330,19 +327,18 @@ func (s *Storage) FinalizeStaged(tempRel, destDir, baseName, fullHash string, mt
 	}, nil
 }
 
-// MoveCollisionSafe di chuyển file srcRel sang "<destDir>/<yyyymm>/<tên an toàn>"
-// mà không ghi đè file khác. yyyymm được giữ nguyên từ segment ngày trong srcRel
-// (ví dụ "recyclebin/202303/a.jpg" → giữ "202303") để bảo toàn ngày gốc; nếu
-// srcRel không có segment yyyymm hợp lệ thì suy từ mtime. Dùng để khôi phục file
-// từ thùng rác (recyclebin/ → photos/). File được rename trực tiếp (cùng
-// filesystem), chỉ hash lại khi cần chọn tên tránh trùng.
+// MoveCollisionSafe moves srcRel to "<destDir>/<yyyymm>/<safeName>" without overwriting
+// another file. It preserves a valid yyyymm segment from srcRel (e.g., "recyclebin/202303/a.jpg"
+// keeps "202303") to retain the original date, falling back to mtime otherwise.
+// Used to restore files from trash (recyclebin/ -> photos/). The file is renamed directly
+// on the same filesystem, hashing the source to resolve filename collisions safely.
 func (s *Storage) MoveCollisionSafe(srcRel, destDir string, mtime time.Time) (*Result, error) {
 	srcAbs, err := s.safeJoin(srcRel)
 	if err != nil {
 		return nil, err
 	}
 
-	// Giữ segment yyyymm từ srcRel nếu hợp lệ, nếu không suy từ mtime.
+	// Preserve yyyymm from srcRel when valid; otherwise derive from mtime.
 	yyyymm := yyyymmFromRel(srcRel)
 	if yyyymm == "" {
 		yyyymm = yyyymmFromTime(mtime)
@@ -350,7 +346,7 @@ func (s *Storage) MoveCollisionSafe(srcRel, destDir string, mtime time.Time) (*R
 
 	baseName := filepath.Base(srcRel)
 
-	// Hash file nguồn để collisionSafeName có thể so sánh nội dung khi trùng tên.
+	// Hash the source file so collisionSafeName can compare content on name collisions.
 	fullHash, srcSize, err := hashFileAt(srcAbs)
 	if err != nil {
 		return nil, err
@@ -362,10 +358,10 @@ func (s *Storage) MoveCollisionSafe(srcRel, destDir string, mtime time.Time) (*R
 		return nil, err
 	}
 	if err := os.MkdirAll(destDirAbs, 0o755); err != nil {
-		return nil, fmt.Errorf("tạo thư mục đích: %w", err)
+		return nil, fmt.Errorf("create destination directory: %w", err)
 	}
 
-	// Chọn tên + rename là một khối nguyên tử (xem placeMu).
+	// Name selection and rename must be atomic together (see placeMu).
 	abs, err := func() (string, error) {
 		s.placeMu.Lock()
 		defer s.placeMu.Unlock()
@@ -378,11 +374,11 @@ func (s *Storage) MoveCollisionSafe(srcRel, destDir string, mtime time.Time) (*R
 		if err != nil {
 			return "", err
 		}
-		// Nếu đích đã tồn tại với nội dung trùng (idempotent) → xoá nguồn, không rename đè.
+		// If destination already exists with identical content (idempotent), remove source without overwriting.
 		if _, statErr := os.Stat(abs); statErr == nil {
 			_ = os.Remove(srcAbs)
 		} else if err := os.Rename(srcAbs, abs); err != nil {
-			return "", fmt.Errorf("rename vào đích: %w", err)
+			return "", fmt.Errorf("rename to destination: %w", err)
 		}
 		return abs, nil
 	}()
@@ -396,7 +392,7 @@ func (s *Storage) MoveCollisionSafe(srcRel, destDir string, mtime time.Time) (*R
 
 	fi, err := os.Stat(abs)
 	if err != nil {
-		return nil, fmt.Errorf("stat file đích: %w", err)
+		return nil, fmt.Errorf("stat destination file: %w", err)
 	}
 
 	return &Result{
@@ -407,8 +403,8 @@ func (s *Storage) MoveCollisionSafe(srcRel, destDir string, mtime time.Time) (*R
 	}, nil
 }
 
-// yyyymmFromRel trích segment "yyyymm" (6 chữ số) ở vị trí thứ hai của rel, ví
-// dụ "recyclebin/202303/a.jpg" → "202303". Trả rỗng nếu không khớp.
+// yyyymmFromRel extracts a 6-digit "yyyymm" second path segment from rel, e.g.,
+// "recyclebin/202303/a.jpg" -> "202303". Returns empty string if not matched.
 func yyyymmFromRel(rel string) string {
 	parts := strings.Split(filepath.ToSlash(rel), "/")
 	if len(parts) >= 3 {
@@ -429,27 +425,28 @@ func yyyymmFromRel(rel string) string {
 	return ""
 }
 
-// hashFileAt tính SHA-256 (hex) và kích thước của một file theo đường dẫn tuyệt đối.
+// hashFileAt computes the hex-encoded SHA-256 checksum and byte size of a file at abs.
 func hashFileAt(abs string) (string, int64, error) {
 	f, err := os.Open(abs)
 	if err != nil {
-		return "", 0, fmt.Errorf("mở file nguồn: %w", err)
+		return "", 0, fmt.Errorf("open source file: %w", err)
 	}
 	defer f.Close()
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	if err != nil {
-		return "", 0, fmt.Errorf("hash file nguồn: %w", err)
+		return "", 0, fmt.Errorf("hash source file: %w", err)
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// CleanupStale xoá dữ liệu tạm bị bỏ dở lâu hơn maxAge:
-//   - .uploads/<user>/<uuid>/: phiên chunked upload mà app huỷ nhưng không gửi DELETE.
-//   - .staging/*.part: file staging mồ côi (vd server bị kill giữa lúc ghi).
+// CleanupStale deletes abandoned temporary artifacts older than maxAge:
+//   - .uploads/<user>/<uuid>/: chunked upload sessions cancelled without sending DELETE.
+//   - .staging/*.part: orphaned staging files (e.g., if the server was killed mid-write).
+//   - .thumbs/<xx>/*.tmp.jpg: orphaned temporary thumbnail files.
 //
-// "Lần hoạt động cuối" của một phiên chunk là mtime mới nhất trong thư mục đó,
-// nên phiên đang upload (vừa ghi chunk) không bị xoá. Trả số mục đã xoá.
+// A chunk session's last activity is the newest mtime in its directory, so active
+// uploads are preserved. Returns the number of items removed.
 func (s *Storage) CleanupStale(maxAge time.Duration) (int, error) {
 	cutoff := time.Now().Add(-maxAge)
 	removed := 0
@@ -501,7 +498,7 @@ func (s *Storage) CleanupStale(maxAge time.Duration) (int, error) {
 		}
 	}
 
-	// File tạm của thumbnail (.thumbs/<xx>/*.tmp.jpg) còn sót khi tiến trình bị kill.
+	// Temporary thumbnail files (.thumbs/<xx>/*.tmp.jpg) left behind if the process was killed.
 	thumbsAbs := filepath.Join(s.root, ".thumbs")
 	shards, err := os.ReadDir(thumbsAbs)
 	if err != nil && !os.IsNotExist(err) {
@@ -530,7 +527,7 @@ func (s *Storage) CleanupStale(maxAge time.Duration) (int, error) {
 	return removed, nil
 }
 
-// latestModTime trả mtime mới nhất của thư mục dir và các entry trực tiếp trong nó.
+// latestModTime returns the newest mtime across dir and its direct entries.
 func latestModTime(dir string) time.Time {
 	var latest time.Time
 	if fi, err := os.Stat(dir); err == nil {
@@ -548,7 +545,7 @@ func latestModTime(dir string) time.Time {
 	return latest
 }
 
-// Mkdir tạo một thư mục (cho WebDAV MKCOL).
+// Mkdir creates a directory (used for WebDAV MKCOL).
 func (s *Storage) Mkdir(relPath string) error {
 	abs, err := s.safeJoin(relPath)
 	if err != nil {
@@ -557,7 +554,7 @@ func (s *Storage) Mkdir(relPath string) error {
 	return os.MkdirAll(abs, 0o755)
 }
 
-// Stat trả thông tin file/thư mục.
+// Stat returns file or directory info and its absolute path.
 func (s *Storage) Stat(relPath string) (os.FileInfo, string, error) {
 	abs, err := s.safeJoin(relPath)
 	if err != nil {
@@ -567,7 +564,7 @@ func (s *Storage) Stat(relPath string) (os.FileInfo, string, error) {
 	return fi, abs, err
 }
 
-// Remove xoá file hoặc cây thư mục.
+// Remove deletes a file or directory tree.
 func (s *Storage) Remove(relPath string) error {
 	abs, err := s.safeJoin(relPath)
 	if err != nil {
@@ -576,7 +573,7 @@ func (s *Storage) Remove(relPath string) error {
 	return os.RemoveAll(abs)
 }
 
-// Open mở file để đọc (dùng cho dashboard/thumbnail).
+// Open opens a file for reading (used by dashboard/thumbnails).
 func (s *Storage) Open(relPath string) (*os.File, error) {
 	abs, err := s.safeJoin(relPath)
 	if err != nil {
@@ -585,10 +582,10 @@ func (s *Storage) Open(relPath string) (*os.File, error) {
 	return os.Open(abs)
 }
 
-// Root trả thư mục gốc tuyệt đối.
+// Root returns the configured root directory path.
 func (s *Storage) Root() string { return s.root }
 
-// relPathFromRoot tính đường dẫn tương đối từ root tới abs.
+// relPathFromRoot computes the path of abs relative to root.
 func relPathFromRoot(root, abs string) string {
 	rel, err := filepath.Rel(root, abs)
 	if err != nil {
