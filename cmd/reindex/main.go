@@ -1,7 +1,16 @@
-// Command reindex quét thư mục dữ liệu và dựng lại bảng Postgres từ chính các file.
-// Dùng khi mất/đổi Postgres: file-trên-đĩa là source of truth.
+// Command reindex scans the PhotoVault data directory and rebuilds the
+// PostgreSQL metadata index directly from files on disk.
+//
+// Use this command to recover the index after database loss or migration:
+// files on disk are always the source of truth.
+//
+// Usage:
 //
 //	go run ./cmd/reindex
+//
+// Flags:
+//
+//	-env   path to the .env configuration file (default ".env")
 package main
 
 import (
@@ -16,31 +25,31 @@ import (
 )
 
 func main() {
-	envPath := flag.String("env", ".env", "đường dẫn file .env")
+	envPath := flag.String("env", ".env", "path to .env configuration file")
 	flag.Parse()
 
 	cfg, err := config.Load(*envPath)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "nạp cấu hình:", err)
+		fmt.Fprintln(os.Stderr, "load config:", err)
 		os.Exit(1)
 	}
 	if cfg.PGDSN == "" {
-		fmt.Fprintln(os.Stderr, "reindex cần APP_PG_DSN trong .env")
+		fmt.Fprintln(os.Stderr, "reindex requires APP_PG_DSN in .env")
 		os.Exit(1)
 	}
 
 	ctx := context.Background()
 	pg, err := store.NewPostgres(ctx, cfg.PGDSN)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "kết nối Postgres:", err)
+		fmt.Fprintln(os.Stderr, "connect Postgres:", err)
 		os.Exit(1)
 	}
 	defer pg.Close()
 
 	rep, err := integrity.Reindex(ctx, cfg.DataDir, cfg.User, pg)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "reindex lỗi:", err)
+		fmt.Fprintln(os.Stderr, "reindex failed:", err)
 		os.Exit(1)
 	}
-	fmt.Printf("Đã index: %d file | Xoá bản ghi cũ: %d\n", rep.Indexed, rep.Removed)
+	fmt.Printf("Indexed: %d files | Removed stale records: %d\n", rep.Indexed, rep.Removed)
 }

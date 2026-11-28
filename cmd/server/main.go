@@ -1,13 +1,14 @@
-// Command server khởi động Go fake Nextcloud server.
+// Command server starts the PhotoVault Nextcloud-compatible raw photo and video
+// backup server along with its built-in web gallery dashboard.
 //
-// Cách chạy:
+// Usage:
 //
-//	cp .env.example .env   # rồi điền giá trị
+//	cp .env.example .env   # configure environment values
 //	go run ./cmd/server
 //
-// Cờ:
+// Flags:
 //
-//	-env   đường dẫn file .env (mặc định ".env")
+//	-env   path to the .env configuration file (default ".env")
 package main
 
 import (
@@ -24,19 +25,19 @@ import (
 )
 
 func main() {
-	envPath := flag.String("env", ".env", "đường dẫn file .env")
+	envPath := flag.String("env", ".env", "path to .env configuration file")
 	flag.Parse()
 
 	cfg, err := config.Load(*envPath)
 	if err != nil {
-		slog.Error("nạp cấu hình thất bại", "err", err)
+		slog.Error("failed to load configuration", "err", err)
 		os.Exit(1)
 	}
 
 	logger := newLogger(cfg.LogLevel)
 
 	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
-		logger.Error("tạo thư mục dữ liệu thất bại", "dir", cfg.DataDir, "err", err)
+		logger.Error("failed to create data directory", "dir", cfg.DataDir, "err", err)
 		os.Exit(1)
 	}
 
@@ -44,14 +45,14 @@ func main() {
 
 	pg, err := store.NewPostgres(ctx, cfg.PGDSN)
 	if err != nil {
-		logger.Error("kết nối Postgres thất bại", "err", err)
+		logger.Error("failed to connect to Postgres", "err", err)
 		os.Exit(1)
 	}
 	defer pg.Close()
 
 	rd, err := store.NewRedis(ctx, cfg.RedisAddr, cfg.RedisPassword, cfg.RedisDB, cfg.RedisPrefix)
 	if err != nil {
-		logger.Error("kết nối Redis thất bại", "err", err)
+		logger.Error("failed to connect to Redis", "err", err)
 		os.Exit(1)
 	}
 	defer rd.Close()
@@ -59,7 +60,7 @@ func main() {
 	st := storage.New(cfg.DataDir)
 	go runJanitor(st, logger)
 
-	logger.Info("khởi động photovault",
+	logger.Info("starting photovault",
 		"user", cfg.User,
 		"data_dir", cfg.DataDir,
 		"tls", cfg.UsesTLS(),
@@ -75,20 +76,21 @@ func main() {
 		Redis:   rd,
 	}
 	if err := server.Run(deps); err != nil {
-		logger.Error("server dừng với lỗi", "err", err)
+		logger.Error("server exited with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-// runJanitor dọn chunk upload bị bỏ dở và file staging mồ côi quá 24h — chạy lúc
-// khởi động rồi mỗi giờ một lần. 24h khớp thời hạn phiên chunked upload của Nextcloud.
+// runJanitor removes abandoned chunked uploads and orphaned staging files older
+// than 24 hours, running at startup and hourly thereafter. The 24h window
+// matches Nextcloud's chunked upload session lifetime.
 func runJanitor(st *storage.Storage, logger *slog.Logger) {
 	const maxAge = 24 * time.Hour
 	for {
 		if n, err := st.CleanupStale(maxAge); err != nil {
-			logger.Warn("dọn file tạm lỗi", "err", err)
+			logger.Warn("failed to clean up stale temp files", "err", err)
 		} else if n > 0 {
-			logger.Info("đã dọn file tạm bị bỏ dở", "so_muc", n)
+			logger.Info("cleaned up abandoned temp files", "count", n)
 		}
 		time.Sleep(time.Hour)
 	}

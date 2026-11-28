@@ -1,7 +1,7 @@
-// Package storage ghi ảnh/video RAW xuống đĩa với hai bảo đảm toàn vẹn cốt lõi
-// (DESIGN.md §6b):
-//   - Ghi atomic: ghi ra *.part rồi fsync rồi rename → không bao giờ để file ghi dở.
-//   - Checksum khi ghi: tính SHA-256 trong lúc stream, không đọc lại file.
+// Package storage writes raw photos and videos to disk with two core integrity
+// guarantees (ARCHITECTURE.md §7):
+//   - Atomic writes: stream to *.part, fsync, then rename so partial files never appear.
+//   - Streaming checksums: compute SHA-256 while writing with no extra disk read pass.
 package storage
 
 import (

@@ -1,6 +1,6 @@
-// Package integrity cài hai lệnh bảo vệ dữ liệu (DESIGN.md §6b):
-//   - Verify: quét đĩa, so SHA-256 với Postgres, báo file lệch/thiếu.
-//   - Reindex: quét đĩa dựng lại bảng Postgres (phục hồi khi mất DB).
+// Package integrity implements PhotoVault's data protection workflows (ARCHITECTURE.md §7):
+//   - Verify: scans disk files, compares SHA-256 checksums with Postgres, and reports mismatches or missing entries.
+//   - Reindex: scans disk files and rebuilds the Postgres metadata index (disk-first recovery).
 package integrity
 
 import (
@@ -149,11 +149,10 @@ func Reindex(ctx context.Context, root, user string, pg *store.Postgres) (*Reind
 		if taken.IsZero() {
 			taken = time.Now()
 		}
-		// is_trash suy từ thư mục cấp cao nhất của rel (layout tự mô tả theo
-		// DESIGN.md §6b): "recyclebin/..." → trong thùng rác; "photos/..." →
-		// ảnh thường. File layout phẳng cũ ("<user>/...") được index là không-rác.
-		// LƯU Ý: dup_of KHÔNG thể dựng lại từ đĩa nên để NULL; file layout phẳng
-		// cũ không được tự động di trú trong thay đổi này (vẫn coi là không-rác).
+		// Infer is_trash from the top-level directory of rel (self-describing
+		// layout per ARCHITECTURE.md §7): "recyclebin/..." is in trash; "photos/..."
+		// is an active photo. Legacy flat layout files ("<user>/...") are indexed
+		// as non-trash. Note: dup_of cannot be reconstructed from disk so it remains NULL.
 		isTrash := topLevelDir(rel) == "recyclebin"
 		// M2 — logical_path không được lưu trên đĩa nên dựng BEST-EFFORT:
 		// "<user>/Photos/<tên gốc>". Thư mục logic gốc mà app từng dùng không

@@ -59,7 +59,7 @@ Many self-hosted photo managers (such as Immich) transcode media, reorganize fol
                                                                        └────────────────┘
 ```
 
-For deep design rationale and protocol notes, see [`DESIGN.md`](./DESIGN.md).
+For deep design rationale and protocol notes, see [`ARCHITECTURE.md`](./ARCHITECTURE.md).
 
 ---
 
@@ -186,7 +186,7 @@ photovault/
 ├── Caddyfile.example    # Sample Caddy reverse proxy config (up to 5 GB uploads)
 ├── photovault.service   # Production systemd unit with GOMEMLIMIT & MemoryMax
 ├── deploy.sh            # Build, run, verify, reindex & systemd installer script
-└── DESIGN.md            # Detailed architecture & protocol documentation
+└── ARCHITECTURE.md      # Problem statement, architecture & protocol documentation
 ```
 
 ---

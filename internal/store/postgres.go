@@ -1,7 +1,7 @@
-// Package store quản lý metadata (PostgreSQL) và token/cache (Redis).
+// Package store manages the PostgreSQL metadata index and Redis token/cache store.
 //
-// Nguyên tắc cốt lõi (xem DESIGN.md §6b): FILE TRÊN ĐĨA là source of truth.
-// Postgres chỉ là chỉ mục tra cứu; mất Postgres vẫn khôi phục được bằng reindex.
+// Core principle (see ARCHITECTURE.md §5): FILES ON DISK are the source of truth.
+// PostgreSQL is strictly a rebuildable index; if lost, it can be restored via reindex.
 package store
 
 import (
